@@ -28,6 +28,7 @@ from .constants import (
     HIGH_ALTITUDE_TEAMS,
     arena_info,
     clean_team_box,
+    get_league_config,
     haversine_km,
 )
 from .ratings import (
@@ -158,18 +159,21 @@ def build_nba_match_features(
     player_box: pd.DataFrame | None = None,
     schedule: pd.DataFrame | None = None,
     *,
+    league: str = "nba",
     team_ratings: pd.DataFrame | None = None,
     team_roster: pd.DataFrame | None = None,
     rating_config: TeamRatingConfig | None = None,
 ) -> pd.DataFrame:
-    """Construct strictly causal pre-game NBA match features (< game_date)."""
-    tb_clean = clean_team_box(team_box, schedule=schedule)
-    tr = team_ratings if team_ratings is not None else build_causal_team_ratings(team_box, schedule=schedule, config=rating_config)
+    """Construct strictly causal pre-game NBA or WNBA match features (< game_date)."""
+    lcfg = get_league_config(league)
+    alt_teams = lcfg["high_altitude_teams"]
+    tb_clean = clean_team_box(team_box, schedule=schedule, league=league)
+    tr = team_ratings if team_ratings is not None else build_causal_team_ratings(team_box, schedule=schedule, config=rating_config, league=league)
 
     if team_roster is not None:
         rost = team_roster
     elif player_box is not None and not player_box.empty:
-        _, rost = build_causal_player_impact_and_roster(player_box, schedule=schedule)
+        _, rost = build_causal_player_impact_and_roster(player_box, schedule=schedule, league=league)
     else:
         rost = None
 
@@ -237,7 +241,7 @@ def build_nba_match_features(
             ht = str(hts[idx]); at = str(ats[idx])
             is_n = bool(neuts[idx])
             v_city = str(vcities[idx]) if is_n else None
-            v_lat, v_lon, v_elev, _ = arena_info(ht, neutral_city=v_city)
+            v_lat, v_lon, v_elev, _ = arena_info(ht, neutral_city=v_city, league=league)
 
             # Home schedule
             hds = tm_dates[ht]
@@ -247,7 +251,7 @@ def build_nba_match_features(
                 h34 = 1.0 if sum(1 for d in hds[-5:] if 1 <= (day_int - d) <= 3) >= 2 else 0.0
             else:
                 hr, hb2b, h34 = 4, 0.0, 0.0
-            hpv = arena_info(ht) if hr > 6 else tm_prev_venue.get(ht, arena_info(ht))
+            hpv = arena_info(ht, league=league) if hr > 6 else tm_prev_venue.get(ht, arena_info(ht, league=league))
             hdist = haversine_km(hpv[0], hpv[1], v_lat, v_lon)
 
             # Away schedule
@@ -258,11 +262,11 @@ def build_nba_match_features(
                 a34 = 1.0 if sum(1 for d in ads[-5:] if 1 <= (day_int - d) <= 3) >= 2 else 0.0
             else:
                 ar, ab2b, a34 = 4, 0.0, 0.0
-            apv = arena_info(at) if ar > 6 else tm_prev_venue.get(at, arena_info(at))
+            apv = arena_info(at, league=league) if ar > 6 else tm_prev_venue.get(at, arena_info(at, league=league))
             adist = haversine_km(apv[0], apv[1], v_lat, v_lon)
 
             hr_c = min(5, max(1, hr)); ar_c = min(5, max(1, ar))
-            alt_flag = 1.0 if ((not is_n) and ht in HIGH_ALTITUDE_TEAMS) else 0.0
+            alt_flag = 1.0 if ((not is_n) and ht in alt_teams) else 0.0
             s_h_rest[idx] = float(hr_c); s_a_rest[idx] = float(ar_c)
             s_rest_diff[idx] = float(min(4, hr_c) - min(4, ar_c))
             s_hb2b[idx] = hb2b; s_ab2b[idx] = ab2b
@@ -274,7 +278,7 @@ def build_nba_match_features(
 
         for idx in range(lo, hi):
             ht = str(hts[idx]); at = str(ats[idx])
-            v_info = arena_info(ht, neutral_city=(str(vcities[idx]) if bool(neuts[idx]) else None))
+            v_info = arena_info(ht, neutral_city=(str(vcities[idx]) if bool(neuts[idx]) else None), league=league)
             tm_dates[ht].append(day_int)
             tm_dates[at].append(day_int)
             tm_prev_venue[ht] = v_info

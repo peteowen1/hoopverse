@@ -1,17 +1,44 @@
-"""hoop_py: Strictly causal NBA player-level prop, injury-redistribution, ratings, and match modeling."""
+"""hoop_py: Strictly causal Men's NBA & Women's WNBA ratings, EPV, WPA, match & player-prop modeling."""
 from .constants import (
     ARENA_REGISTRY,
     HIGH_ALTITUDE_TEAMS,
+    LEAGUE_CONFIG,
     NBA_30,
+    WNBA_ARENA_REGISTRY,
+    WNBA_TEAMS,
     arena_info,
     clean_player_box,
     clean_schedule,
     clean_team_box,
+    get_league_config,
     haversine_km,
     normalize_pos_bucket,
     normalize_team_abbr,
 )
-from .ingest import NBA_CACHE_DIR, cache_health_summary, load_nba_cache, sync_nba_data
+from .epv import (
+    EPV_GEO_FEATS,
+    XPTS_GEO_FEATS,
+    EPVModel,
+    ShotDualTrackModel,
+    add_causal_shooter_finishing_features,
+    compute_player_epv_ledger,
+    evaluate_epv_oos,
+    evaluate_shot_dual_track_oos,
+    fit_epv_model,
+    fit_shot_dual_track_model,
+)
+from .ingest import (
+    NBA_CACHE_DIR,
+    WNBA_CACHE_DIR,
+    cache_health_summary,
+    get_league_cache_dir,
+    load_league_cache,
+    load_league_pbp,
+    load_nba_cache,
+    sync_league_data,
+    sync_nba_data,
+    sync_wnba_data,
+)
 from .live import fetch_espn_nba_injuries, get_upcoming_nba_games, score_upcoming_nba_slate
 from .match_model import (
     NBA_MARGIN_FEATS,
@@ -24,6 +51,12 @@ from .match_model import (
     generate_oof_match_predictions,
     predict_spread_prob,
     predict_total_prob,
+)
+from .pbp import (
+    PBP_REQUIRED_COLS,
+    load_offline_closing_spreads,
+    load_prepared_pbp,
+    prepare_pbp_events,
 )
 from .player_props import (
     MIN_FEATS,
@@ -44,11 +77,22 @@ from .ratings import (
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
 )
+from .wpa import (
+    DualTrackWPModel,
+    attach_prematch_strength_to_pbp,
+    compute_player_wpa_ledger,
+    evaluate_dual_track_wp_oos,
+    fit_dual_track_wp_model,
+)
 
 __all__ = [
     "NBA_30",
+    "WNBA_TEAMS",
+    "LEAGUE_CONFIG",
     "HIGH_ALTITUDE_TEAMS",
     "ARENA_REGISTRY",
+    "WNBA_ARENA_REGISTRY",
+    "get_league_config",
     "normalize_team_abbr",
     "normalize_pos_bucket",
     "haversine_km",
@@ -57,8 +101,14 @@ __all__ = [
     "clean_team_box",
     "clean_player_box",
     "NBA_CACHE_DIR",
+    "WNBA_CACHE_DIR",
+    "get_league_cache_dir",
+    "sync_league_data",
     "sync_nba_data",
+    "sync_wnba_data",
+    "load_league_cache",
     "load_nba_cache",
+    "load_league_pbp",
     "cache_health_summary",
     "TeamRatingConfig",
     "build_causal_team_ratings",
@@ -85,6 +135,25 @@ __all__ = [
     "evaluate_nba_match_oos",
     "predict_spread_prob",
     "predict_total_prob",
+    "PBP_REQUIRED_COLS",
+    "prepare_pbp_events",
+    "load_prepared_pbp",
+    "load_offline_closing_spreads",
+    "XPTS_GEO_FEATS",
+    "EPV_GEO_FEATS",
+    "ShotDualTrackModel",
+    "EPVModel",
+    "add_causal_shooter_finishing_features",
+    "fit_shot_dual_track_model",
+    "evaluate_shot_dual_track_oos",
+    "fit_epv_model",
+    "evaluate_epv_oos",
+    "compute_player_epv_ledger",
+    "DualTrackWPModel",
+    "attach_prematch_strength_to_pbp",
+    "fit_dual_track_wp_model",
+    "evaluate_dual_track_wp_oos",
+    "compute_player_wpa_ledger",
     "fetch_espn_nba_injuries",
     "get_upcoming_nba_games",
     "score_upcoming_nba_slate",

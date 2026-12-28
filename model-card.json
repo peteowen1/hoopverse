@@ -1,18 +1,18 @@
 {
   "verse": "hoopverse",
-  "domain": "Basketball (NBA)",
-  "champion_version": "v2.0 (2H Opp-Adj Team Ridge + Causal Player Impact + Antisymmetric Match Model + Shot-Volume/Pos-Injury Props + Calibrated NegBin/HetNorm)",
+  "domain": "Basketball (NBA & WNBA)",
+  "champion_version": "v3.0 (Men's NBA + Women's WNBA: 2H Opp-Adj Team Ridge + Causal Player Impact + Antisymmetric Match Model + NegBin Props + Dual-Track Shot xPts + EPV + Structural WP/WPA)",
   "market_free": true,
-  "primary_metric": "Locked 2026 OOS (Train <=2025): Match (n=1,322) Win LL 0.5844 (Acc 69.5%, Brier 0.1999, Mgn MAE 11.119, Tot RMSE 19.136); Props T-30m (n=24,267) MIN MAE 4.495 (-1.292 vs base), PTS 4.675 (-0.377, NegBin O/U LL 0.6815), REB 1.908 (-0.089, LL 0.6437), AST 1.390 (-0.074, LL 0.6163), 3PM 0.938 (-0.024, LL 0.5353 vs 0.5788 Norm), PRA 6.008 (-0.715, LL 0.6850). Untouched 2027 Confirmation (n=478 matches / 9,137 props): Win LL 0.6227, Mgn MAE 11.172, Tot MAE 14.740, MIN 4.444, PTS 4.689, PRA 6.038.",
-  "market_benchmark": "Pending Basketball Betfair Historical Basic Plan activation + Sportsbet/AU bookie NBA prop closing archive (all live exports gated oos_proven=false)",
-  "market_status": "UNBENCHMARKED VS CLOSING MARKET (strictly beats internal baselines & v1 across all 6 props + match spread/total/moneyline; awaiting Betfair Basketball closing lines)",
+  "primary_metric": "NBA Locked 2026-27 OOS (Train <=2025): Match (n=1,799) Win LL 0.5946 vs Closing Spread 0.5870 (gap +0.0076, 95% CI [+0.0010, +0.0146], Corr 0.9519, Mgn MAE 11.126 vs 10.970); Props T-30m (n=33,404) MIN 4.482, PTS 4.680 (NegBin LL 0.6791), 3PM 0.938 (LL 0.5366 vs 0.5792 Norm), PRA 6.016; Shot xPts (n=319,817) full LL 0.62123 vs geo 0.62339 (-216 bps, ECE 0.0075, odd-even r=+0.443); EPV (n=857,025) RMSE 1.0773 (-0.0421 vs base); Structural WP (n=877,648) full LL 0.4384 vs neutral 0.4811 (-427 bps, ECE 0.0138, Q4 ECE 0.0047). WNBA Locked 2026 OOS (Train <=2025): Match (n=354) Win LL 0.5785 vs Closing Spread 0.5804 (gap -0.0020, 95% CI [-0.0185, +0.0149], Mgn MAE 9.849 vs 9.853, WITHIN NOISE); Props (n=6,098) all 6 beat baseline; Shot xPts (n=48,509) full LL 0.63404 vs geo 0.63678 (-274 bps, ECE 0.0065, odd-even r=+0.330); Structural WP (n=144,325) full LL 0.4206 vs neutral 0.4688 (-481 bps, ECE 0.0151).",
+  "market_benchmark": "ESPN Closing Vegas Spreads offline benchmark (NBA 2026-27 n=1,799; WNBA 2026 n=354); Betfair Basketball Basic Plan & Sportsbet player-prop closing archive pending (live exports gated oos_proven=false)",
+  "market_status": "WITHIN NOISE (WNBA 2026 Closing Spread -0.0020 LL, CI [-0.0185, +0.0149]) / MARKET BETTER (NBA 2026-27 Closing Spread +0.0076 LL, CI [+0.0010, +0.0146])",
   "last_validated_date": "2026-12-29",
-  "frozen_holdout": "2027 NBA season remainder (post-2026-12-29)",
+  "frozen_holdout": "2027 NBA remainder (post-2026-12-29) & 2027 WNBA season",
   "experiment_log": "docs/research-experiments-log.md",
   "known_weaknesses": [
-    "Not yet benchmarked against Betfair Exchange / Pinnacle NBA closing lines or historical Sportsbet player prop lines (oos_proven=false on all live exports)",
-    "Match Total predictions drifted ~3.0 pts high in 2026-27 under a static Train<=2025 fit due to league pace/ORtg shift; online expanding refit and deeper 2018-2022 history needed",
-    "Player Impact uses box-score prior + minutes-weighted plus-minus rather than stint-level play-by-play RAPM (needs espn_nba_pbp ingestion)",
-    "Live upcoming slate exporter currently relies on ESPN public injury JSON without confirmed T-30m starting-5 feeds (defaults safely to mode='pre_lineup' T-24h parity)"
+    "NBA Match Model trails closing Vegas spreads by +0.0076 LL (+0.157 pts MAE); market-residual X-ray points to stronger player-impact & fast-form weights (ready to wire causal PBP EPV ratings into match_model.py)",
+    "Match Total predictions drifted ~3.0 pts high in 2026-27 under static Train<=2025 fit; online expanding refit and deeper 2018-2022 history needed",
+    "Player Props & WNBA Totals not yet benchmarked against historical sportsbook closing lines (oos_proven=false on all live exports)",
+    "Live upcoming slate exporter defaults safely to mode='pre_lineup' (T-24h) until confirmed T-30m starting-5 feed is wired"
   ]
 }

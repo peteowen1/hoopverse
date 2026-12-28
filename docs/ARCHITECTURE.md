@@ -1,64 +1,39 @@
-# `hoopverse` — Architecture
+# `hoopverse` — Architecture (`v3.0`, Men's NBA + Women's WNBA)
 
-`hoopverse` is Pete's strictly causal, 100% market-free NBA predictive modeling engine covering team/player ratings, match outcomes (Moneyline, Spread, Total), and player props (Minutes, Points, Rebounds, Assists, 3PM, PRA).
+`hoopverse` is Pete's strictly causal, 100% market-free basketball modeling engine covering **both Men's NBA (48 min) and Women's WNBA (40 min)** across ratings, match outcomes, player props, Dual-Track Shot Expected Points (`xpts_geo` + `xpts_full`), canonical Expected Possession Value (`epv_geo`), and Dual-Track Structural Win Probability (`wp_neutral` + `wp_full`) & Fair Clutch WPA.
 
-## 1. Data Flow
+## 1. Unified Multi-League Data Flow
 
 ```
-sportsdataverse-data (GitHub Releases: espn_nba_{player_boxscores,team_boxscores,schedules})
-        │  src/hoop_py/ingest.py  (atomic parquet cache -> C:\dev\local_odds_cache\nba\)
+sportsdataverse-data (hoopR NBA + wehoop WNBA GitHub Releases)
+  • player_box, team_box, schedule, play_by_play (170 identical cols across NBA & WNBA)
+        │  src/hoop_py/ingest.py  -> C:\dev\local_odds_cache\{nba,wnba}\
         ▼
-Clean NBA-30 Data Layer (src/hoop_py/constants.py)
-  • Excludes All-Star / Rising Stars / non-NBA-30 exhibitions
-  • Computes symmetric Dean Oliver possessions (FGA + 0.44*FTA - OREB + TOV)
-  • Normalizes team pace & player minutes to 48-minute regulation using OT periods
-  • Maps all 30 franchises to arena lat/lon/elevation/timezone + canonical G/F/C buckets
+Clean League Layer (src/hoop_py/constants.py & src/hoop_py/pbp.py)
+  • NBA_30 (48m, 2880s) & WNBA_TEAMS 15 franchises (40m, 2400s); All-Star/Team USA excluded
+  • Exact Dean Oliver possessions + 48m/40m OT-normalized pace & minutes
+  • Strict pre-event PBP scoreboard (within-game shift(1); row 0 guaranteed 0-0)
+  • Pre-release shot geometry (ZERO is_assisted, is_blocked, is_and_one leakage!)
         │
-        ├──────────────────────────────┐
-        ▼                              ▼
-Causal Ratings Engine           Live Injury & Schedule Layer
-(src/hoop_py/ratings.py)        (src/hoop_py/live.py)
-  • Two-horizon (28d/150d)        • ESPN public NBA injuries API
-    opponent-adjusted Ridge       • Upcoming uncompleted schedule
-    for ORtg, DRtg, Pace,         • Exact train/serve parity by
-    Four Factors + 3P luck          appending unplayed rows after
-  • Season-boundary carryover       completed history
-    & exact posterior SE
-  • Causal Player Impact
-    (72% Box-Prior + 28% reg. PM)
-    + pre-tipoff active/missing
-    roster strength & continuity
-        │
-        ├──────────────────────────────┐
-        ▼                              ▼
-Match Model v2                  Player Props Engine v2
-(src/hoop_py/match_model.py)    (src/hoop_py/player_props.py)
-  • Antisymmetric zero-intercept  • Stage 1: Causal Minutes (OT-norm,
-    Margin Ridge (exact neutral     position-aware injury redist.,
-    symmetry: 0.0 margin / 50%)     game-script blowout risk, playoffs)
-  • Physics-offset Total Ridge    • Stage 2: Prop-specific Shot-Volume
-    anchored on live causal         x Shrunk-Efficiency physics +
-    phys_total_slow                 opponent positional defense (G/F/C)
-  • Heteroscedastic Margin SD     • Hybrid Physics Ridge + 0.50x
-    + calibrated Win Probability    Regularized LightGBM Residual
-  • Strictly causal expanding     • Coherent PRA blend (50/50 sum + direct)
-    OOF game-script feed ───────► • Dual-track parity: Confirmed (T-30m)
-                                    vs Pre-Lineup (T-24h, zero starter leak)
-                                  • Calibrated Negative Binomial (5 counts)
-                                    & Heteroscedastic Normal (minutes)
-        │                              │
-        └──────────────┬───────────────┘
-                       ▼
-    scripts/export_upcoming_nba.py -> upcoming_nba_slate.json
-    (ready for C:\dev\betting / hub.inthegame.blog with oos_proven=False)
+        ├───────────────────────────────┬───────────────────────────────┐
+        ▼                               ▼                               ▼
+Causal Ratings Engine           Match & Player Props v2         Dual-Track In-Game Engine v3
+(src/hoop_py/ratings.py)        (match_model.py,                (epv.py & wpa.py —
+  • 2H (28d/150d) opp-adj        player_props.py, live.py)       Playbook Section 11)
+    Multi-RHS Cholesky Ridge      • Antisymmetric Margin +        • Layer 1: xpts_geo (blind)
+    (ORtg/DRtg/Pace/4-Factors)      Physics-Offset Total +          + xpts_full (causal shooter)
+  • Causal Player Impact            Het Margin SD + WP            • Layer 2: epv_geo (sole
+    (72% Box + 28% reg. PM)       • Minutes x Shot-Vol/Eff          canonical rating ledger ->
+    + active/missing roster         Props + Pos-Aware Injury        5-pillar Player EPV Ledger)
+    strength & continuity           + Hybrid Ridge/0.5x LGBM      • Layer 3: wp_neutral (0-0
+                                    + Calibrated NegBin/HetNorm     exact 0.50, 0.5*EPV half-
+                                  • Live ESPN injury & slate        poss threat) + wp_full
+                                    exporter (oos_proven=false)     (+ OOF pre-match strength)
+                                                                    -> Fair Clutch WPA Ledger
 ```
 
-## 2. Core Modeling Guardrails
+## 2. Dual-Track In-Game Modeling Rules (Playbook Section 11)
 
-1. **Zero Future Leakage (`game_date < as_of_date`):** All team Ridge solvers, player impact EWMAs, minutes-weighted rate EWMAs, opponent positional defense, and rest/travel trackers emit pre-game state for an entire game date BEFORE updating on any outcome from that date.
-2. **100% Market-Free Inputs:** Zero bookmaker, Pinnacle, or Betfair prices enter features or training. Market odds are strictly offline benchmarks.
-3. **Train/Serve Parity:**
-   - Match model uses zero post-hoc starter flags (works identically at T-24h and T-30m).
-   - Player props explicitly separate `mode="confirmed"` (T-30m) from `mode="pre_lineup"` (T-24h, invariant to post-hoc `is_starter`).
-   - Coach's-decision healthy bench DNPs are excluded from injury-absence pools.
-4. **Frozen Confirmation Holdout:** All feature/hyperparameter selection occurs strictly via `2024 + 2025` expanding walk-forward CV. `2026` is the locked OOS benchmark; `2027` (`2026-10` to `2026-12-27`) is the confirmation holdout; post-`2026-12-29` `2027` is the live frozen holdout.
+1. **Terminal Shot Conversion (`epv.py`):** Track A (`xpts_geo`) is 100% blind to shooter/team identity and excludes all post-release tags (`is_assisted`, `is_blocked`, `is_and_one`), powering fair finishing attribution (`pts_oe = actual_pts - xpts_geo`, preserving odd-even finishing skill `r = +0.443` NBA / `+0.330` WNBA). Track B (`xpts_full`) anchors on strictly OOF `logit(p_make_geo)` + causal pre-match shooter zone skill.
+2. **Mid-Chain EPV (`epv.py`):** Sole canonical rating ledger is player/team-agnostic `epv_geo`. Player EPV decomposes into `epv_shooting`, `epv_shot_creation`, `epv_playmaking`, `epv_rebounding`, and `epv_defense`.
+3. **Structural Win Probability (`wpa.py`):** Uses exact alternating-possession half-possession threat (`0.5 * home_poss_sign * epv_geo`) with mirror augmentation and strict monotonicity constraints. Track A (`wp_neutral`) powers fair clutch `wpa_neutral` and Leverage Index (`LI`); Track B (`wp_full`) adds strictly causal market-free `pred_margin` decaying smoothly over remaining clock.

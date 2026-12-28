@@ -1,4 +1,9 @@
-"""Free sportsdataverse-data NBA parquet ingestion for hoopverse (cached in C:/dev/local_odds_cache/nba)."""
+"""Free sportsdataverse-data NBA & WNBA parquet ingestion for hoopverse.
+
+Caches strictly outside git under:
+  - Men's NBA:   C:/dev/local_odds_cache/nba/
+  - Women's WNBA: C:/dev/local_odds_cache/wnba/
+"""
 from __future__ import annotations
 
 import pathlib
@@ -8,14 +13,45 @@ import pandas as pd
 import requests
 
 NBA_CACHE_DIR = pathlib.Path(r"C:\dev\local_odds_cache\nba")
+WNBA_CACHE_DIR = pathlib.Path(r"C:\dev\local_odds_cache\wnba")
 SDV_BASE = "https://github.com/sportsdataverse/sportsdataverse-data/releases/download"
+
+LEAGUE_SPECS: dict[str, dict[str, Any]] = {
+    "nba": {
+        "cache_dir": NBA_CACHE_DIR,
+        "default_seasons": (2023, 2024, 2025, 2026, 2027),
+        "tables": (
+            ("player_box", "espn_nba_player_boxscores", "player_box", "nba_player_box_all.parquet"),
+            ("team_box", "espn_nba_team_boxscores", "team_box", "nba_team_box_all.parquet"),
+            ("schedule", "espn_nba_schedules", "nba_schedule", "nba_schedule_all.parquet"),
+        ),
+        "pbp": ("pbp", "espn_nba_pbp", "play_by_play"),
+    },
+    "wnba": {
+        "cache_dir": WNBA_CACHE_DIR,
+        "default_seasons": (2022, 2023, 2024, 2025, 2026),
+        "tables": (
+            ("player_box", "espn_wnba_player_boxscores", "player_box", "wnba_player_box_all.parquet"),
+            ("team_box", "espn_wnba_team_boxscores", "team_box", "wnba_team_box_all.parquet"),
+            ("schedule", "espn_wnba_schedules", "wnba_schedule", "wnba_schedule_all.parquet"),
+        ),
+        "pbp": ("pbp", "espn_wnba_pbp", "play_by_play"),
+    },
+}
+
+
+def get_league_cache_dir(league: str = "nba") -> pathlib.Path:
+    lg = str(league).strip().lower()
+    if lg not in LEAGUE_SPECS:
+        raise ValueError(f"Unsupported league {league!r}; expected one of {tuple(LEAGUE_SPECS)}")
+    return LEAGUE_SPECS[lg]["cache_dir"]
 
 
 def _download_parquet(url: str, dest: pathlib.Path, *, force: bool = False) -> pathlib.Path | None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and dest.stat().st_size > 1024:
         return dest
-    r = requests.get(url, timeout=60, allow_redirects=True)
+    r = requests.get(url, timeout=120, allow_redirects=True)
     if r.status_code != 200 or len(r.content) < 512:
         return None
     tmp = dest.with_suffix(".parquet.tmp")
@@ -32,59 +68,149 @@ def _write_parquet_atomic(df: pd.DataFrame, dest: pathlib.Path) -> pathlib.Path:
     return dest
 
 
-def sync_nba_data(
-    seasons: Iterable[int] = (2023, 2024, 2025, 2026, 2027),
-    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+def sync_league_data(
+    league: str = "nba",
+    seasons: Iterable[int] | None = None,
+    cache_dir: pathlib.Path | None = None,
     *,
+    include_pbp: bool = False,
     force: bool = False,
     refresh_latest: bool = True,
-) -> dict[str, pathlib.Path]:
-    """Download NBA player boxscores, team boxscores, and schedules from sportsdataverse-data."""
-    out: dict[str, pathlib.Path] = {}
-    seasons_list = sorted({int(s) for s in seasons})
+) -> dict[str, Any]:
+    """Download boxscores, schedules, and (optionally) play-by-play parquets for NBA or WNBA."""
+    lg = str(league).strip().lower()
+    if lg not in LEAGUE_SPECS:
+        raise ValueError(f"Unsupported league {league!r}")
+    spec = LEAGUE_SPECS[lg]
+    cdir = cache_dir or spec["cache_dir"]
+    seasons_list = sorted({int(s) for s in (seasons if seasons is not None else spec["default_seasons"])})
     max_yr = max(seasons_list) if seasons_list else 2027
+    out: dict[str, Any] = {}
 
-    for kind, tag, prefix, merged_name in (
-        ("player_box", "espn_nba_player_boxscores", "player_box", "nba_player_box_all.parquet"),
-        ("team_box", "espn_nba_team_boxscores", "team_box", "nba_team_box_all.parquet"),
-        ("schedule", "espn_nba_schedules", "nba_schedule", "nba_schedule_all.parquet"),
-    ):
+    for kind, tag, prefix, merged_name in spec["tables"]:
         frames: list[pd.DataFrame] = []
         for yr in seasons_list:
             do_force = force or (refresh_latest and yr == max_yr)
             p = _download_parquet(
                 f"{SDV_BASE}/{tag}/{prefix}_{yr}.parquet",
-                cache_dir / f"{prefix}_{yr}.parquet",
+                cdir / f"{prefix}_{yr}.parquet",
                 force=do_force,
             )
             if p is not None:
                 frames.append(pd.read_parquet(p))
         if frames:
             merged = pd.concat(frames, ignore_index=True)
-            dest = _write_parquet_atomic(merged, cache_dir / merged_name)
-            out[kind] = dest
+            out[kind] = _write_parquet_atomic(merged, cdir / merged_name)
+
+    if include_pbp:
+        _, tag, prefix = spec["pbp"]
+        pbp_paths: list[pathlib.Path] = []
+        for yr in seasons_list:
+            do_force = force or (refresh_latest and yr == max_yr)
+            p = _download_parquet(
+                f"{SDV_BASE}/{tag}/{prefix}_{yr}.parquet",
+                cdir / f"{prefix}_{yr}.parquet",
+                force=do_force,
+            )
+            if p is not None:
+                pbp_paths.append(p)
+        out["pbp"] = pbp_paths
 
     return out
 
 
-def load_nba_cache(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load merged local NBA player_box, team_box, and schedule parquets."""
-    pb = pd.read_parquet(cache_dir / "nba_player_box_all.parquet")
-    tb = pd.read_parquet(cache_dir / "nba_team_box_all.parquet")
-    sc_p = cache_dir / "nba_schedule_all.parquet"
+def sync_nba_data(
+    seasons: Iterable[int] = (2023, 2024, 2025, 2026, 2027),
+    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+    *,
+    include_pbp: bool = False,
+    force: bool = False,
+    refresh_latest: bool = True,
+) -> dict[str, Any]:
+    """Download Men's NBA boxscores, schedules, and optional PBP from sportsdataverse-data."""
+    return sync_league_data(
+        "nba", seasons=seasons, cache_dir=cache_dir,
+        include_pbp=include_pbp, force=force, refresh_latest=refresh_latest,
+    )
+
+
+def sync_wnba_data(
+    seasons: Iterable[int] = (2022, 2023, 2024, 2025, 2026),
+    cache_dir: pathlib.Path = WNBA_CACHE_DIR,
+    *,
+    include_pbp: bool = True,
+    force: bool = False,
+    refresh_latest: bool = True,
+) -> dict[str, Any]:
+    """Download Women's WNBA boxscores, schedules, and optional PBP from sportsdataverse-data."""
+    return sync_league_data(
+        "wnba", seasons=seasons, cache_dir=cache_dir,
+        include_pbp=include_pbp, force=force, refresh_latest=refresh_latest,
+    )
+
+
+def load_league_cache(
+    league: str = "nba",
+    cache_dir: pathlib.Path | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load merged local player_box, team_box, and schedule parquets for NBA or WNBA."""
+    lg = str(league).strip().lower()
+    cdir = cache_dir or get_league_cache_dir(lg)
+    pb = pd.read_parquet(cdir / f"{lg}_player_box_all.parquet")
+    tb = pd.read_parquet(cdir / f"{lg}_team_box_all.parquet")
+    sc_p = cdir / f"{lg}_schedule_all.parquet"
     sc = pd.read_parquet(sc_p) if sc_p.exists() else pd.DataFrame()
     return pb, tb, sc
 
 
-def cache_health_summary(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> dict[str, Any]:
-    """Return freshness & coverage diagnostics for the local NBA parquet cache."""
-    pb, tb, sc = load_nba_cache(cache_dir)
+def load_nba_cache(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load merged local NBA player_box, team_box, and schedule parquets."""
+    return load_league_cache("nba", cache_dir=cache_dir)
+
+
+def load_league_pbp(
+    league: str = "nba",
+    seasons: Iterable[int] | None = None,
+    columns: list[str] | None = None,
+    cache_dir: pathlib.Path | None = None,
+) -> pd.DataFrame:
+    """Load per-season PBP parquets for NBA or WNBA with optional column pruning."""
+    lg = str(league).strip().lower()
+    cdir = cache_dir or get_league_cache_dir(lg)
+    if seasons is None:
+        files = sorted(cdir.glob("play_by_play_*.parquet"))
+    else:
+        files = [cdir / f"play_by_play_{int(yr)}.parquet" for yr in sorted({int(s) for s in seasons})]
+        files = [p for p in files if p.exists()]
+    if not files:
+        raise FileNotFoundError(f"No play_by_play_*.parquet files found in {cdir}")
+    import pyarrow.parquet as pq
+    frames = []
+    for p in files:
+        if columns is not None:
+            avail = set(pq.ParquetFile(p).schema_arrow.names)
+            cols_use = [c for c in columns if c in avail]
+            df_i = pd.read_parquet(p, columns=cols_use)
+        else:
+            df_i = pd.read_parquet(p)
+        frames.append(df_i)
+    return pd.concat(frames, ignore_index=True)
+
+
+def cache_health_summary(league: str = "nba", cache_dir: pathlib.Path | None = None) -> dict[str, Any]:
+    """Return freshness & coverage diagnostics for the local NBA or WNBA parquet cache."""
+    lg = str(league).strip().lower()
+    cdir = cache_dir or get_league_cache_dir(lg)
+    pb, tb, sc = load_league_cache(lg, cache_dir=cdir)
     pb_dates = pd.to_datetime(pb["game_date"], errors="coerce")
     tb_dates = pd.to_datetime(tb["game_date"], errors="coerce")
+    pbp_files = sorted(p.name for p in cdir.glob("play_by_play_*.parquet"))
     return {
+        "league": lg,
         "player_box_rows": int(len(pb)),
         "team_box_rows": int(len(tb)),
         "schedule_rows": int(len(sc)),
+        "pbp_files": pbp_files,
         "seasons": sorted(int(s) for s in tb["season"].dropna().unique()),
         "min_game_date": str(tb_dates.min().date()) if tb_dates.notna().any() else None,
         "max_game_date": str(tb_dates.max().date()) if tb_dates.notna().any() else None,
@@ -93,7 +219,6 @@ def cache_health_summary(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> dict[str, A
 
 
 if __name__ == "__main__":
-    res = sync_nba_data()
-    for k, p in res.items():
-        df = pd.read_parquet(p)
-        print(f"NBA {k:14s}: {df.shape} | cols={list(df.columns)[:12]}")
+    for lg in ("nba", "wnba"):
+        res = sync_league_data(lg, include_pbp=True, refresh_latest=False)
+        print(f"Synced {lg.upper()}: { {k: (len(v) if isinstance(v, list) else str(v.name)) for k, v in res.items()} }")

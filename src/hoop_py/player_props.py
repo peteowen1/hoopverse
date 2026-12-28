@@ -39,6 +39,7 @@ except Exception:  # pragma: no cover
 from .constants import (
     HIGH_ALTITUDE_TEAMS,
     clean_player_box,
+    get_league_config,
 )
 from .ratings import (
     N_TEAMS,
@@ -346,22 +347,30 @@ def build_causal_nba_player_features(
     schedule: pd.DataFrame | None = None,
     config: NBAPropConfig | None = None,
     *,
+    league: str = "nba",
     team_ratings: pd.DataFrame | None = None,
     match_preds: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build strictly causal pre-tipoff NBA player-game features (game_date < current_game_date).
-
-    Uses contiguous NumPy state arrays for ~10-20x speedup over Python object loops.
-    """
+    """Build strictly causal pre-tipoff NBA or WNBA player-game features (game_date < current_game_date)."""
     cfg = config or NBAPropConfig()
-    pb = clean_player_box(player_box, schedule=schedule)
+    lcfg = get_league_config(league)
+    teams_sorted = tuple(sorted(lcfg["teams"]))
+    team_idx_map = {t: i for i, t in enumerate(teams_sorted)}
+    n_teams = len(teams_sorted)
+    alt_teams = lcfg["high_altitude_teams"]
+    min_prior = float(lcfg["min_prior"])
+    absent_cut = float(lcfg["min_absent_cut"])
+    p_ortg = float(lcfg["prior_ortg"])
+    p_pace = float(lcfg["prior_pace"])
+
+    pb = clean_player_box(player_box, schedule=schedule, league=league)
 
     # Team causal opponent-adjusted pace, ORtg/DRtg, and Four Factors
     tr_map: dict[tuple[str, str], tuple[float, ...]] = {}
     if team_ratings is not None and not team_ratings.empty:
         tr = team_ratings
     elif team_box is not None and not team_box.empty:
-        tr = build_causal_team_ratings(team_box, schedule=schedule)
+        tr = build_causal_team_ratings(team_box, schedule=schedule, league=league)
     else:
         tr = pd.DataFrame()
 
@@ -391,8 +400,8 @@ def build_causal_nba_player_features(
     uniq_aids, aid_idx = np.unique(pb["athlete_id"].to_numpy(), return_inverse=True)
     n_pl = len(uniq_aids)
     pos_arr = pb["pos_bucket"].map(POS_IDX).to_numpy(dtype=np.int32)
-    tm_arr = pb["team"].map(TEAM_IDX).to_numpy(dtype=np.int32)
-    opp_arr = pb["opponent"].map(TEAM_IDX).to_numpy(dtype=np.int32)
+    tm_arr = pb["team"].map(team_idx_map).to_numpy(dtype=np.int32)
+    opp_arr = pb["opponent"].map(team_idx_map).to_numpy(dtype=np.int32)
 
     gdates = pb["gdate"].to_numpy()
     gdays = gdates.astype("datetime64[D]").astype(np.int64)
@@ -454,16 +463,16 @@ def build_causal_nba_player_features(
     fg3_m_e = np.zeros(n_pl); fg3_a_e = np.zeros(n_pl)
     ft_m_e = np.zeros(n_pl); ft_a_e = np.zeros(n_pl)
 
-    opp_pos_stat = np.zeros((N_TEAMS, 3, 5), dtype=np.float64)
-    opp_pos_min = np.zeros((N_TEAMS, 3), dtype=np.float64)
-    opp_tot_stat = np.zeros((N_TEAMS, 5), dtype=np.float64)
-    opp_tot_den = np.zeros(N_TEAMS, dtype=np.float64)
+    opp_pos_stat = np.zeros((n_teams, 3, 5), dtype=np.float64)
+    opp_pos_min = np.zeros((n_teams, 3), dtype=np.float64)
+    opp_tot_stat = np.zeros((n_teams, 5), dtype=np.float64)
+    opp_tot_den = np.zeros(n_teams, dtype=np.float64)
 
-    tm_dates: list[list[int]] = [[] for _ in range(N_TEAMS)]
-    tm_recent_roster: list[list[set[int]]] = [[] for _ in range(N_TEAMS)]
+    tm_dates: list[list[int]] = [[] for _ in range(n_teams)]
+    tm_recent_roster: list[list[set[int]]] = [[] for _ in range(n_teams)]
 
-    prop_priors_pm = np.array([0.44, 0.18, 0.10, 0.05, 0.72])
-    opp_tot_priors = np.array([113.5, 44.0, 26.0, 13.0, 183.5])
+    prop_priors_pm = np.array(lcfg["prop_priors_pm"], dtype=np.float64)
+    opp_tot_priors = np.array(lcfg["opp_tot_priors"], dtype=np.float64)
     pos_priors_pm = np.array([
         [0.46, 0.13, 0.15, 0.07, 0.74],
         [0.43, 0.19, 0.08, 0.05, 0.70],
@@ -543,7 +552,7 @@ def build_causal_nba_player_features(
                 if min_f_d[p_i] <= 0.0:
                     continue
                 em = min_f_n[p_i] / (min_f_d[p_i] + 0.5)
-                if em < 12.0:
+                if em < absent_cut:
                     continue
                 pb_i = int(last_pos[p_i])
                 wf = max(1.0, wmin_f[p_i])
@@ -579,11 +588,11 @@ def build_causal_nba_player_features(
             else:
                 d_rest, b2b, g34 = 3, 0.0, 0.0
 
-            away_alt = 1.0 if (is_home[idx] < 0.5 and oa_s in HIGH_ALTITUDE_TEAMS) else 0.0
+            away_alt = 1.0 if (is_home[idx] < 0.5 and oa_s in alt_teams) else 0.0
 
-            mf = (min_f_n[p_i] + kf * 18.0) / (min_f_d[p_i] + kf)
-            ms = (min_s_n[p_i] + ks * 18.0) / (min_s_d[p_i] + ks)
-            mc = (min_c_n[p_i] + 15.0 * 18.0) / (min_c_d[p_i] + 15.0)
+            mf = (min_f_n[p_i] + kf * min_prior) / (min_f_d[p_i] + kf)
+            ms = (min_s_n[p_i] + ks * min_prior) / (min_s_d[p_i] + ks)
+            mc = (min_c_n[p_i] + 15.0 * min_prior) / (min_c_d[p_i] + 15.0)
             if min_s_d[p_i] > 1.5:
                 m_mean = min_s_n[p_i] / min_s_d[p_i]
                 msd = float(np.sqrt(max(4.0, (min_sq_s_n[p_i] / min_s_d[p_i]) - m_mean * m_mean)))
@@ -631,16 +640,16 @@ def build_causal_nba_player_features(
             m_sp_st = min(3.0, float(marr[pb_i, 5]))
             m_op_min = max(0.0, m_tot_min - m_sp_min)
 
-            tm_r = tr_map.get((gid, ta_s), (99.5, 99.5, 114.0, 114.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-            op_r = tr_map.get((gid, oa_s), (99.5, 99.5, 114.0, 114.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            tm_r = tr_map.get((gid, ta_s), (p_pace, p_pace, p_ortg, p_ortg, 0.0, 0.0, 0.0, 0.0, 0.0))
+            op_r = tr_map.get((gid, oa_s), (p_pace, p_pace, p_ortg, p_ortg, 0.0, 0.0, 0.0, 0.0, 0.0))
             ep_s = 0.5 * (tm_r[0] + op_r[0])
             ep_f = 0.5 * (tm_r[1] + op_r[1])
 
             if (gid, ta_s) in mp_map:
                 pt_pts, po_pts, ptot, pm_s = mp_map[(gid, ta_s)]
             else:
-                pt_pts = ep_s * (tm_r[2] + op_r[3] - 114.0) / 100.0 + (1.3 if is_home[idx] > 0.5 else -1.3)
-                po_pts = ep_s * (op_r[2] + tm_r[3] - 114.0) / 100.0 + (-1.3 if is_home[idx] > 0.5 else 1.3)
+                pt_pts = ep_s * (tm_r[2] + op_r[3] - p_ortg) / 100.0 + (1.3 if is_home[idx] > 0.5 else -1.3)
+                po_pts = ep_s * (op_r[2] + tm_r[3] - p_ortg) / 100.0 + (-1.3 if is_home[idx] > 0.5 else 1.3)
                 ptot = pt_pts + po_pts
                 pm_s = pt_pts - po_pts
 
@@ -648,7 +657,7 @@ def build_causal_nba_player_features(
             rf_v = (stat_f[p_i] + kf_m * prop_priors_pm) / (wf + kf_m)
             rs_v = (stat_s[p_i] + ks_m * prop_priors_pm) / (ws + ks_m)
             rc_v = (stat_c[p_i] + kc_m * prop_priors_pm) / (wc + kc_m)
-            raw_s_v = (stat_raw_s[p_i] + ks * prop_priors_pm * 18.0) / (min_s_d[p_i] + ks)
+            raw_s_v = (stat_raw_s[p_i] + ks * prop_priors_pm * min_prior) / (min_s_d[p_i] + ks)
             if min_s_d[p_i] > 1.5:
                 rm_v = stat_raw_s[p_i] / min_s_d[p_i]
                 hsd_v = np.sqrt(np.maximum(0.5, (stat_raw_sq_s[p_i] / min_s_d[p_i]) - rm_v * rm_v))
@@ -914,6 +923,7 @@ def fit_nba_player_prop_models(
     train_max_season: int = 2025,
     config: NBAPropConfig | None = None,
     mode: str = "confirmed",
+    min_rotation_cut: float = 14.0,
 ) -> NBAPropModels:
     """Fit causal Minutes + 5 Player Prop models strictly on seasons <= train_max_season."""
     if mode not in ("confirmed", "pre_lineup"):
@@ -922,7 +932,7 @@ def fit_nba_player_prop_models(
     tr = feat_df[
         (feat_df["season"] <= train_max_season)
         & (feat_df["n_prev_games"] >= 5)
-        & (feat_df["min_ewma_slow"] >= 14.0)
+        & (feat_df["min_ewma_slow"] >= min_rotation_cut)
     ].copy()
 
     m_cols = MIN_FEATS_CONFIRMED if mode == "confirmed" else MIN_FEATS_PRE_LINEUP
@@ -996,12 +1006,13 @@ def evaluate_nba_player_props_oos(
     *,
     test_min_season: int = 2026,
     test_max_season: int | None = None,
+    min_rotation_cut: float = 14.0,
 ) -> pd.DataFrame:
-    """Evaluate Minutes + 5 NBA player props strictly out-of-sample (MAE, RMSE, O/U LogLoss, Brier, ECE)."""
+    """Evaluate Minutes + 5 NBA/WNBA player props strictly out-of-sample (MAE, RMSE, O/U LogLoss, Brier, ECE)."""
     mask = (
         (feat_df["season"] >= test_min_season)
         & (feat_df["n_prev_games"] >= 5)
-        & (feat_df["min_ewma_slow"] >= 14.0)
+        & (feat_df["min_ewma_slow"] >= min_rotation_cut)
     )
     if test_max_season is not None:
         mask &= feat_df["season"] <= test_max_season

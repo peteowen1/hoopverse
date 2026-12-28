@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hoop-py"
-version = "0.2.0"
-description = "Strictly causal NBA player-level prop, injury-redistribution, team/player ratings, and match modeling."
+version = "0.3.0"
+description = "Strictly causal Men's NBA & Women's WNBA ratings, EPV, WPA, match, and player-prop modeling."
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",

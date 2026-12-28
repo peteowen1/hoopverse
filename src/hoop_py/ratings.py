@@ -23,11 +23,12 @@ from .constants import (
     NBA_30,
     clean_player_box,
     clean_team_box,
+    get_league_config,
 )
 
 TEAMS_SORTED: tuple[str, ...] = tuple(sorted(NBA_30))
 TEAM_IDX: dict[str, int] = {t: i for i, t in enumerate(TEAMS_SORTED)}
-N_TEAMS: int = len(TEAMS_SORTED)  # 30
+N_TEAMS: int = len(TEAMS_SORTED)  # 30 (default NBA; league-aware solvers use n_teams)
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class _DecayedMultiOffDefRidge:
         season_carry: float,
         prior_means: np.ndarray,
         hca_priors: np.ndarray,
+        n_teams: int = N_TEAMS,
         hca_lambda: float = 4.0,
         compute_se: bool = False,
     ) -> None:
@@ -67,20 +69,21 @@ class _DecayedMultiOffDefRidge:
         self.ridge_lambda = ridge_lambda
         self.season_carry = season_carry
         self.prior_means = np.asarray(prior_means, dtype=np.float64)
+        self.n_teams = int(n_teams)
         self.k = len(self.prior_means)
-        self.p = 2 * N_TEAMS + 2
+        self.p = 2 * self.n_teams + 2
         self.compute_se = compute_se
         self.XtX = np.zeros((self.p, self.p), dtype=np.float64)
         self.Xty = np.zeros((self.p, self.k), dtype=np.float64)
         self.last_day: int | None = None
         self.last_season: int | None = None
         self._reg = np.full(self.p, ridge_lambda, dtype=np.float64)
-        self._reg[2 * N_TEAMS] = 1.0
-        self._reg[2 * N_TEAMS + 1] = hca_lambda
+        self._reg[2 * self.n_teams] = 1.0
+        self._reg[2 * self.n_teams + 1] = hca_lambda
         self._prior_mat = np.zeros((self.p, self.k), dtype=np.float64)
-        self._prior_mat[2 * N_TEAMS + 1, :] = hca_lambda * np.asarray(hca_priors, dtype=np.float64)
+        self._prior_mat[2 * self.n_teams + 1, :] = hca_lambda * np.asarray(hca_priors, dtype=np.float64)
         self._theta = np.zeros((self.p, self.k), dtype=np.float64)
-        self._theta[2 * N_TEAMS + 1, :] = hca_priors
+        self._theta[2 * self.n_teams + 1, :] = hca_priors
         self._diag_inv = np.full(self.p, 1.0 / ridge_lambda, dtype=np.float64)
         self._dirty = True
 
@@ -105,8 +108,8 @@ class _DecayedMultiOffDefRidge:
     def update_obs(self, off_idx: int, def_idx: int, home_sign: float, y_vec: np.ndarray, weight: float = 1.0) -> None:
         yc = y_vec - self.prior_means
         i0 = off_idx
-        i1 = N_TEAMS + def_idx
-        im = 2 * N_TEAMS
+        i1 = self.n_teams + def_idx
+        im = 2 * self.n_teams
         ih = im + 1
         w = weight
         # Direct symmetric unrolled 4-entry rank-1 update (zero inner Python loops!)
@@ -149,18 +152,19 @@ class _DecayedMultiOffDefRidge:
 class _DecayedSymPaceRidge:
     """Fast exponentially decayed opponent-adjusted symmetric Pace Ridge solver."""
 
-    def __init__(self, hl_days: float, ridge_lambda: float, season_carry: float, prior_mean: float = 99.5) -> None:
+    def __init__(self, hl_days: float, ridge_lambda: float, season_carry: float, prior_mean: float = 99.5, n_teams: int = N_TEAMS) -> None:
         self.hl_days = hl_days
         self.ridge_lambda = ridge_lambda
         self.season_carry = season_carry
         self.prior_mean = prior_mean
-        self.p = N_TEAMS + 1
+        self.n_teams = int(n_teams)
+        self.p = self.n_teams + 1
         self.XtX = np.zeros((self.p, self.p), dtype=np.float64)
         self.Xty = np.zeros(self.p, dtype=np.float64)
         self.last_day: int | None = None
         self.last_season: int | None = None
         self._reg = np.full(self.p, ridge_lambda, dtype=np.float64)
-        self._reg[N_TEAMS] = 1.0
+        self._reg[self.n_teams] = 1.0
         self._theta = np.zeros(self.p, dtype=np.float64)
         self._dirty = True
 
@@ -183,7 +187,7 @@ class _DecayedSymPaceRidge:
         if not np.isfinite(pace_48):
             return
         yc = pace_48 - self.prior_mean
-        m = N_TEAMS
+        m = self.n_teams
         w = weight
         self.XtX[i, i] += w; self.XtX[i, j] += w; self.XtX[i, m] += w
         self.XtX[j, i] += w; self.XtX[j, j] += w; self.XtX[j, m] += w
@@ -205,35 +209,43 @@ def build_causal_team_ratings(
     team_box: pd.DataFrame,
     schedule: pd.DataFrame | None = None,
     config: TeamRatingConfig | None = None,
+    *,
+    league: str = "nba",
 ) -> pd.DataFrame:
-    """Compute strictly causal day-by-day opponent-adjusted NBA team ratings (< gdate).
-
-    Returns one row per ``(game_id, team)`` with opponent-adjusted ORtg, DRtg, Net Rating,
-    Pace (48-min), Four Factors (eFG%, TOV%, ORB%, FTr), 3P-luck residuals, and epistemic SE.
-    """
+    """Compute strictly causal day-by-day opponent-adjusted NBA or WNBA team ratings (< gdate)."""
     cfg = config or TeamRatingConfig()
-    tb = clean_team_box(team_box, schedule=schedule)
+    lcfg = get_league_config(league)
+    teams_sorted = tuple(sorted(lcfg["teams"]))
+    team_idx_map = {t: i for i, t in enumerate(teams_sorted)}
+    n_teams = len(teams_sorted)
 
-    # Multi-target slow solver: [0]=ortg, [1]=efg, [2]=tov_pct, [3]=orb_pct, [4]=ftr
-    slow_priors = np.array([114.0, 0.545, 0.135, 0.245, 0.245], dtype=np.float64)
-    slow_hca = np.array([2.5, 0.010, -0.004, 0.006, 0.010], dtype=np.float64)
+    tb = clean_team_box(team_box, schedule=schedule, league=league)
+
+    p_ortg = float(lcfg["prior_ortg"])
+    p_pace = float(lcfg["prior_pace"])
+    p_hca = float(lcfg["hca_prior"])
+    slow_priors = np.array(
+        [p_ortg, float(lcfg["prior_efg"]), float(lcfg["prior_tov"]), float(lcfg["prior_orb"]), float(lcfg["prior_ftr"])],
+        dtype=np.float64,
+    )
+    slow_hca = np.array([p_hca, 0.010, -0.004, 0.006, 0.010], dtype=np.float64)
     slow_solv = _DecayedMultiOffDefRidge(
         cfg.slow_hl_days, cfg.ridge_lambda_eff_slow, cfg.season_carry_slow,
-        slow_priors, slow_hca, compute_se=True,
+        slow_priors, slow_hca, n_teams=n_teams, compute_se=True,
     )
     fast_solv = _DecayedMultiOffDefRidge(
         cfg.fast_hl_days, cfg.ridge_lambda_eff_fast, cfg.season_carry_fast,
-        np.array([114.0]), np.array([2.5]), compute_se=False,
+        np.array([p_ortg]), np.array([p_hca]), n_teams=n_teams, compute_se=False,
     )
-    pace_f = _DecayedSymPaceRidge(cfg.fast_hl_days, cfg.ridge_lambda_pace_fast, cfg.season_carry_fast, 99.5)
-    pace_s = _DecayedSymPaceRidge(cfg.slow_hl_days, cfg.ridge_lambda_pace_slow, cfg.season_carry_slow, 99.5)
+    pace_f = _DecayedSymPaceRidge(cfg.fast_hl_days, cfg.ridge_lambda_pace_fast, cfg.season_carry_fast, p_pace, n_teams=n_teams)
+    pace_s = _DecayedSymPaceRidge(cfg.slow_hl_days, cfg.ridge_lambda_pace_slow, cfg.season_carry_slow, p_pace, n_teams=n_teams)
 
-    fg3_off_num = np.zeros(N_TEAMS, dtype=np.float64)
-    fg3_off_den = np.zeros(N_TEAMS, dtype=np.float64)
-    fg3_def_num = np.zeros(N_TEAMS, dtype=np.float64)
-    fg3_def_den = np.zeros(N_TEAMS, dtype=np.float64)
-    team_n_eff = np.zeros(N_TEAMS, dtype=np.float64)
-    team_season_g = np.zeros(N_TEAMS, dtype=np.float64)
+    fg3_off_num = np.zeros(n_teams, dtype=np.float64)
+    fg3_off_den = np.zeros(n_teams, dtype=np.float64)
+    fg3_def_num = np.zeros(n_teams, dtype=np.float64)
+    fg3_def_den = np.zeros(n_teams, dtype=np.float64)
+    team_n_eff = np.zeros(n_teams, dtype=np.float64)
+    team_season_g = np.zeros(n_teams, dtype=np.float64)
     prev_season: int | None = None
     prev_day: int | None = None
 
@@ -243,8 +255,8 @@ def build_causal_team_ratings(
     seasons = tb["season"].to_numpy(dtype=np.int32)
     teams_str = tb["team"].to_numpy()
     opps_str = tb["opponent"].to_numpy()
-    tm_idx = tb["team"].map(TEAM_IDX).to_numpy(dtype=np.int32)
-    op_idx = tb["opponent"].map(TEAM_IDX).to_numpy(dtype=np.int32)
+    tm_idx = tb["team"].map(team_idx_map).to_numpy(dtype=np.int32)
+    op_idx = tb["opponent"].map(team_idx_map).to_numpy(dtype=np.int32)
     is_home = tb["is_home"].to_numpy(dtype=np.float64)
     neutral = tb["neutral_site"].to_numpy(dtype=bool)
     is_po = tb["is_playoffs"].to_numpy(dtype=np.float64)
@@ -299,7 +311,7 @@ def build_causal_team_ratings(
     }
 
     change_idx = np.flatnonzero(np.concatenate(([True], gdays[1:] != gdays[:-1], [True])))
-    lg_fg3 = 0.363
+    lg_fg3 = float(lcfg["prior_fg3"])
 
     for b_i in range(len(change_idx) - 1):
         lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
@@ -331,14 +343,14 @@ def build_causal_team_ratings(
         th_pf = pace_f.solve()
         th_ps = pace_s.solve()
 
-        mu_f = 114.0 + float(th_f[2 * N_TEAMS, 0])
-        mu_s = 114.0 + float(th_s[2 * N_TEAMS, 0])
-        mu_pf = 99.5 + float(th_pf[N_TEAMS])
-        mu_ps = 99.5 + float(th_ps[N_TEAMS])
+        mu_f = p_ortg + float(th_f[2 * n_teams, 0])
+        mu_s = p_ortg + float(th_s[2 * n_teams, 0])
+        mu_pf = p_pace + float(th_pf[n_teams])
+        mu_ps = p_pace + float(th_ps[n_teams])
 
         # Vectorized pre-game emission for the entire game day
         t_sl = tm_idx[lo:hi]
-        d_sl = N_TEAMS + t_sl
+        d_sl = n_teams + t_sl
 
         off_f = th_f[t_sl, 0]; def_f = th_f[d_sl, 0]
         off_s = th_s[t_sl, 0]; def_s = th_s[d_sl, 0]
@@ -432,18 +444,14 @@ def _box_impact_per_48(
 def build_causal_player_impact_and_roster(
     player_box: pd.DataFrame,
     schedule: pd.DataFrame | None = None,
+    *,
+    league: str = "nba",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute strictly causal NBA player impact ratings & pre-tipoff team roster strength.
-
-    Returns:
-      - ``player_impact_df``: per ``(game_id, athlete_id)`` causal pre-game ``hoop_impact``,
-        ``box_impact_p48``, ``pm_impact_p48``, ``impact_n_min``.
-      - ``team_roster_df``: per ``(game_id, team)`` pre-tipoff aggregated
-        ``active_roster_impact``, ``starter5_impact``, ``missing_team_impact``,
-        ``missing_star_impact``, ``roster_continuity``, ``missing_rotation_min``,
-        ``active_roster_n_eff``.
-    """
-    pb = clean_player_box(player_box, schedule=schedule)
+    """Compute strictly causal NBA or WNBA player impact ratings & pre-tipoff team roster strength."""
+    lcfg = get_league_config(league)
+    reg_min = float(lcfg["reg_minutes"])
+    absent_cut = float(lcfg["min_absent_cut"])
+    pb = clean_player_box(player_box, schedule=schedule, league=league)
     pos_g = (pb["pos_bucket"] == "G").to_numpy()
     pos_c = (pb["pos_bucket"] == "C").to_numpy()
     box_p48_arr = _box_impact_per_48(
@@ -462,7 +470,7 @@ def build_causal_player_impact_and_roster(
         pos_c,
     )
     pm_p48_arr = np.clip(
-        pb["plus_minus"].to_numpy(dtype=np.float64) * (48.0 / np.maximum(1.0, pb["minutes"].to_numpy(dtype=np.float64))),
+        pb["plus_minus"].to_numpy(dtype=np.float64) * (reg_min / np.maximum(1.0, pb["minutes"].to_numpy(dtype=np.float64))),
         -35.0,
         35.0,
     )
@@ -589,11 +597,11 @@ def build_causal_player_impact_and_roster(
                 if st is None:
                     continue
                 em = st[4] / max(1e-6, st[5]) if st[5] > 0.0 else 0.0
-                if em >= 12.0:
+                if em >= absent_cut:
                     b_i_p = (st[0] + k_box_min * prior_impact) / (st[1] + k_box_min)
                     pm_i_p = (st[2] + k_pm_min * b_i_p) / (st[3] + k_pm_min)
                     imp_p = 0.72 * b_i_p + 0.28 * pm_i_p
-                    vorp_game = max(0.0, imp_p - prior_impact) * (em / 48.0)
+                    vorp_game = max(0.0, imp_p - prior_impact) * (em / reg_min)
                     miss_min += em
                     miss_imp += vorp_game
                     if vorp_game > miss_star:
