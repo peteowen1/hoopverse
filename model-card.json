@@ -1,0 +1,18 @@
+{
+  "verse": "hoopverse",
+  "domain": "Basketball (NBA)",
+  "champion_version": "v2.0 (2H Opp-Adj Team Ridge + Causal Player Impact + Antisymmetric Match Model + Shot-Volume/Pos-Injury Props + Calibrated NegBin/HetNorm)",
+  "market_free": true,
+  "primary_metric": "Locked 2026 OOS (Train <=2025): Match (n=1,322) Win LL 0.5844 (Acc 69.5%, Brier 0.1999, Mgn MAE 11.119, Tot RMSE 19.136); Props T-30m (n=24,267) MIN MAE 4.495 (-1.292 vs base), PTS 4.675 (-0.377, NegBin O/U LL 0.6815), REB 1.908 (-0.089, LL 0.6437), AST 1.390 (-0.074, LL 0.6163), 3PM 0.938 (-0.024, LL 0.5353 vs 0.5788 Norm), PRA 6.008 (-0.715, LL 0.6850). Untouched 2027 Confirmation (n=478 matches / 9,137 props): Win LL 0.6227, Mgn MAE 11.172, Tot MAE 14.740, MIN 4.444, PTS 4.689, PRA 6.038.",
+  "market_benchmark": "Pending Basketball Betfair Historical Basic Plan activation + Sportsbet/AU bookie NBA prop closing archive (all live exports gated oos_proven=false)",
+  "market_status": "UNBENCHMARKED VS CLOSING MARKET (strictly beats internal baselines & v1 across all 6 props + match spread/total/moneyline; awaiting Betfair Basketball closing lines)",
+  "last_validated_date": "2026-12-29",
+  "frozen_holdout": "2027 NBA season remainder (post-2026-12-29)",
+  "experiment_log": "docs/research-experiments-log.md",
+  "known_weaknesses": [
+    "Not yet benchmarked against Betfair Exchange / Pinnacle NBA closing lines or historical Sportsbet player prop lines (oos_proven=false on all live exports)",
+    "Match Total predictions drifted ~3.0 pts high in 2026-27 under a static Train<=2025 fit due to league pace/ORtg shift; online expanding refit and deeper 2018-2022 history needed",
+    "Player Impact uses box-score prior + minutes-weighted plus-minus rather than stint-level play-by-play RAPM (needs espn_nba_pbp ingestion)",
+    "Live upcoming slate exporter currently relies on ESPN public injury JSON without confirmed T-30m starting-5 feeds (defaults safely to mode='pre_lineup' T-24h parity)"
+  ]
+}
