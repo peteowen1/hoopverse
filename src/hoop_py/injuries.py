@@ -22,6 +22,7 @@ DEFAULT_STATUS_PLAY_PROB: dict[str, float] = {
     "QUESTIONABLE": 0.51,
     "PROBABLE": 0.88,
     "AVAILABLE": 0.96,
+    "UNLISTED": 0.928,  # empirically calibrated P(played | rotation >=14m not on T-60m report, 2019-24 n=129k)
 }
 
 
@@ -117,6 +118,33 @@ def calibrate_injury_status_probs(
     for st, grp in tr.groupby("status_upper"):
         if len(grp) >= 50:
             cal[str(st)] = round(float(grp["did_play"].mean()), 4)
+    # Empirically calibrate UNLISTED rotation-player play rate (replaces guessed 0.97)
+    listed_set = set(zip(tr["gdate"], tr["team_abbr"], tr["pname_norm"]))
+    tm_hist: dict[str, list[set[tuple[str, str]]]] = defaultdict(list)
+    min_ew: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    last_tm_c: dict[str, str] = {}
+    unlist_played: list[float] = []
+    for gd, grp in pb.groupby("gdate", sort=True):
+        for tm in grp["team"].unique():
+            pool: set[tuple[str, str]] = set()
+            for rs in tm_hist[tm][-6:]:
+                pool |= rs
+            for aid, pn in pool:
+                if last_tm_c.get(aid) != tm:
+                    continue
+                em = min_ew[aid][0] / max(1e-6, min_ew[aid][1])
+                if em >= 14.0 and (gd, tm, pn) not in listed_set:
+                    unlist_played.append(1.0 if (gd, tm, pn) in played_set else 0.0)
+        act_tm: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        for r in grp[~grp["dnp"]][["team", "athlete_id", "pname_norm", "minutes_48"]].itertuples(index=False):
+            act_tm[r.team].add((r.athlete_id, r.pname_norm))
+            last_tm_c[r.athlete_id] = r.team
+            min_ew[r.athlete_id][0] = 0.89 * min_ew[r.athlete_id][0] + float(r.minutes_48)
+            min_ew[r.athlete_id][1] = 0.89 * min_ew[r.athlete_id][1] + 1.0
+        for tm, s_tm in act_tm.items():
+            tm_hist[tm].append(s_tm)
+    if len(unlist_played) >= 200:
+        cal["UNLISTED"] = round(float(np.mean(unlist_played)), 4)
     return cal
 
 
@@ -128,6 +156,7 @@ def build_pretipoff_team_roster_strength(
     player_impact: pd.DataFrame | None = None,
     schedule: pd.DataFrame | None = None,
     league: str = "nba",
+    unlisted_p_play: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute 100% HONEST PRE-TIPOFF team roster impact & xRAPM using ONLY recent rotation (< gdate)
     weighted by official pre-tipoff ``p_play`` from ``pretip_injuries`` — ZERO boxscore-scratch lookahead!
@@ -240,8 +269,9 @@ def build_pretipoff_team_roster_strength(
                 if em < 6.0:
                     continue
                 pn = aid_to_pnorm.get(pi, "")
-                # Strict pre-tipoff probability of playing (default 0.97 if not listed on official NBA injury report!)
-                p_play = inj_map.get((day_i, tm, pn), 0.97)
+                # Strict pre-tipoff probability of playing (empirically calibrated UNLISTED rate when not on injury report)
+                u_p = float(unlisted_p_play) if unlisted_p_play is not None else float(DEFAULT_STATUS_PLAY_PROB["UNLISTED"])
+                p_play = inj_map.get((day_i, tm, pn), u_p)
                 p_miss = 1.0 - p_play
 
                 w_act = p_play * em

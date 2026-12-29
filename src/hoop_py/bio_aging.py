@@ -147,6 +147,8 @@ def fit_aging_and_draft_priors(
         pb["minutes"].to_numpy(float),
         (pb["pos_bucket"] == "G").to_numpy(bool),
         (pb["pos_bucket"] == "C").to_numpy(bool),
+        fg3m=pb["fg3m"].to_numpy(float),
+        league=league,
     )
 
     # Minute-weighted season impact per player-season
@@ -235,8 +237,8 @@ def build_causal_hustle_ratings(
     schedule: pd.DataFrame | None = None,
     *,
     league: str = "nba",
-    half_life_games: float = 30.0,
-    prior_minutes: float = 400.0,
+    half_life_games: float = 150.0,
+    prior_minutes: float = 600.0,
     def_weights: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Join official per-game NBA hustle logs onto ESPN player_box and compute strictly causal (< gdate) ratings.

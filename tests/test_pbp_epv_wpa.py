@@ -20,6 +20,7 @@ from hoop_py import (
     build_causal_xrapm_ratings,
     build_nba_match_features,
     build_player_bio_table,
+    calibrate_injury_status_probs,
     compute_player_epv_ledger,
     compute_player_wpa_ledger,
     evaluate_dual_track_wp_oos,
@@ -28,6 +29,8 @@ from hoop_py import (
     extract_pbp_stints,
     fit_aging_and_draft_priors,
     fit_dual_track_wp_model,
+    fit_empirical_game_margin_spm,
+    fit_empirical_zone_xpts,
     fit_epv_model,
     fit_shot_dual_track_model,
     generate_oof_match_predictions,
@@ -216,3 +219,29 @@ def test_v6_xpts_stints_luck_adj_xrapm_matchup_and_darko_hl_causality() -> None:
     f2 = build_causal_nba_player_features(pb_mut, schedule=sc25, league="nba")
     f25 = f1["season"] == 2025
     assert np.allclose(f1.loc[f25, "points_rate_opt"].to_numpy(), f2.loc[f25, "points_rate_opt"].to_numpy(), atol=1e-12)
+
+
+def test_v7_empirical_spm_zone_xpts_and_unlisted_calibration() -> None:
+    if not (WNBA_CACHE_DIR / "play_by_play_2026.parquet").exists():
+        pytest.skip("local WNBA cache absent")
+
+    # 1. Empirical Game-Margin SPM fitter (zero hand-picked BPM weights)
+    pb_w, tb_w, sc_w = load_league_cache("wnba")
+    spm_w = fit_empirical_game_margin_spm(pb_w[pb_w["season"] >= 2018], tb_w[tb_w["season"] >= 2018], sc_w[sc_w["season"] >= 2018], league="wnba", train_max_season=2024, ridge_alpha=200.0)
+    assert len(spm_w["weights"]) == 13 and np.all(np.isfinite(spm_w["weights"]))
+    assert spm_w["weights"][0] > 0.0 and spm_w["weights"][6] > 0.0 and spm_w["weights"][9] < 0.0
+    assert spm_w["cold_start_prior"] < -3.0
+
+    # 2. Empirical Zone xPts fitter
+    raw_w = load_league_pbp("wnba", seasons=[2024, 2025], columns=STINT_PBP_COLS)
+    zx = fit_empirical_zone_xpts(raw_w, train_max_season=2025)
+    assert zx["rim"] > zx["ab3"] > zx["mid"]
+    assert 0.70 <= zx["ft"] <= 0.88
+
+    # 3. Empirical UNLISTED injury play-rate calibration
+    if (NBA_CACHE_DIR / "nba_injury_report_all.parquet").exists():
+        pb_n, _, _ = load_league_cache("nba")
+        inj = load_nba_injury_reports()
+        pre60 = parse_pretipoff_injury_reports(inj[inj["season"] == 2025], lead_minutes=60, league="nba")
+        cal = calibrate_injury_status_probs(pre60, pb_n[pb_n["season"] == 2025], train_max_season=2025, league="nba")
+        assert "UNLISTED" in cal and 0.85 <= cal["UNLISTED"] <= 0.98

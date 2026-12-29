@@ -53,7 +53,7 @@ def build_causal_matchup_tracking_ratings(
     *,
     league: str = "nba",
     half_life_off: float = 15.0,
-    half_life_def: float = 35.0,
+    half_life_def: float = 100.0,
     def_weights: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Join per-game Second Spectrum off/def matchup logs onto ESPN player_box and emit strictly < gdate features."""
