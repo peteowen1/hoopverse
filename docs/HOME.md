@@ -12,4 +12,5 @@ Strictly causal, 100% market-free **Men's NBA & Women's WNBA** ratings, Dual-Tra
   - Full `v5.0` NBA + WNBA xRAPM, Bio/Hustle, T-60m Injury Parity & Conservation Props locked OOS benchmark: `python scripts/benchmark_v5_full.py`
   - Full `v4.0` NBA + WNBA xRAPM Match & Props locked OOS benchmark: `python scripts/benchmark_v4_full.py`
   - NBA + WNBA EPV, Shot xPts, Dual-Track WPA & offline closing-spread benchmark: `python scripts/benchmark_pbp_epv_wpa.py --league both`
-  - Live NBA slate export: `python scripts/export_upcoming_nba.py --sync` (or `--offline`)
+  - Live `v7.0` NBA T-30m slate export + shadow CLV log: `python scripts/export_upcoming_nba.py` (add `--sync` to refresh 2027 parquets, or `--offline`)
+  - NBA & WNBA `v7.0` leaderboards export (`.json`/`.csv` out of git): `python scripts/export_v7_leaderboards.py`

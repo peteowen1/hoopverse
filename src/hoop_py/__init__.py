@@ -57,7 +57,15 @@ from .injuries import (
     calibrate_injury_status_probs,
     parse_pretipoff_injury_reports,
 )
-from .live import fetch_espn_nba_injuries, get_upcoming_nba_games, score_upcoming_nba_slate
+from .live import (
+    append_shadow_slate_log,
+    fetch_espn_nba_injuries,
+    fetch_live_nba_lineups,
+    fetch_official_nba_injury_pdf,
+    get_upcoming_nba_games,
+    parse_official_nba_injury_pdf_text,
+    score_upcoming_nba_slate,
+)
 from .match_model import (
     NBA_MARGIN_FEATS,
     NBA_MATCH_FEATS,
@@ -220,7 +228,11 @@ __all__ = [
     "fit_dual_track_wp_model",
     "evaluate_dual_track_wp_oos",
     "compute_player_wpa_ledger",
+    "append_shadow_slate_log",
     "fetch_espn_nba_injuries",
+    "fetch_live_nba_lineups",
+    "fetch_official_nba_injury_pdf",
+    "parse_official_nba_injury_pdf_text",
     "get_upcoming_nba_games",
     "score_upcoming_nba_slate",
 ]
