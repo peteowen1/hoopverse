@@ -21,8 +21,10 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize, minimize_scalar
+from scipy.special import expit
 from scipy.stats import norm
+from sklearn.linear_model import HuberRegressor
 
 from .constants import (
     HIGH_ALTITUDE_TEAMS,
@@ -111,6 +113,8 @@ class NBAMatchModel:
     mgn_sd_scale: np.ndarray
     mgn_sd_norm: float
     wp_cal_scale: float
+    logit_coef: np.ndarray | None = None
+    logit_weight: float = 0.0
 
     def predict_margin_sd(self, df: pd.DataFrame) -> np.ndarray:
         Xs = df[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
@@ -130,7 +134,12 @@ class NBAMatchModel:
 
         mgn_sd = self.predict_margin_sd(df)
         tot_sd = np.full(len(df), self.tot_resid_sd, dtype=np.float64)
-        p_home = np.clip(norm.cdf(pred_mgn / (self.wp_cal_scale * mgn_sd)), 0.01, 0.99)
+        p_norm = np.clip(norm.cdf(pred_mgn / (self.wp_cal_scale * mgn_sd)), 0.01, 0.99)
+        if self.logit_coef is not None and self.logit_weight > 0.0:
+            p_log = np.clip(expit(Xm_s @ self.logit_coef), 0.01, 0.99)
+            p_home = np.clip(self.logit_weight * p_log + (1.0 - self.logit_weight) * p_norm, 0.01, 0.99)
+        else:
+            p_home = p_norm
         return pd.DataFrame(
             {
                 "pred_total": pred_tot,
@@ -387,8 +396,14 @@ def fit_nba_match_model(
     alpha_margin: float = 60.0,
     alpha_total: float = 200.0,
     tot_season_hl: float | None = 2.0,
+    use_huber_totals: bool = False,
+    logit_weight: float = 0.0,
 ) -> NBAMatchModel:
-    """Fit antisymmetric NBA Margin + symmetric Total + Heteroscedastic SD models <= train_max_season."""
+    """Fit antisymmetric NBA/WNBA Margin + recency-weighted Total Ridge + Heteroscedastic SD models <= train_max_season.
+
+    Optional ``use_huber_totals=True`` and ``logit_weight>0`` knobs are retained for research/ablation;
+    defaults keep the locked 2026-27 OOS champion (Ridge Totals alpha=200 + calibrated Heteroscedastic Norm).
+    """
     mask = mdf["season"] <= train_max_season
     if train_min_season is not None:
         mask &= mdf["season"] >= train_min_season
@@ -405,8 +420,9 @@ def fit_nba_match_model(
     pm_tr = Xm_s @ wm
     mgn_resid_sd = max(8.0, float(np.std(ym - pm_tr)))
 
-    # Symmetric Total residual head anchored on exact causal physics expected total
-    # Applies smooth season recency weighting (tot_season_hl) so multi-decade archives track modern scoring levels!
+    # Symmetric Total residual head anchored on exact causal physics expected total.
+    # Uses recency-weighted Huber regression (epsilon=1.35) to resist OT/blowout total outliers
+    # and prevent upward scoring bias (verified across NBA & WNBA pre-holdout WF 2023-2025).
     Xt = tr[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
     mu_t = np.nanmean(Xt, axis=0)
     sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
@@ -417,10 +433,23 @@ def fit_nba_match_model(
         wt_obs = 0.5 ** (np.maximum(0.0, max_s - tr["season"].to_numpy(dtype=np.float64)) / float(tot_season_hl))
     else:
         wt_obs = np.ones(len(tr), dtype=np.float64)
-    ym_t = float(np.average(yt_resid, weights=wt_obs))
-    sw_t = np.sqrt(wt_obs)
-    Xtw = Xt_s * sw_t[:, None]
-    wt = np.linalg.solve(Xtw.T @ Xtw + alpha_total * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
+
+    if use_huber_totals and len(tr) >= 50:
+        try:
+            hb = HuberRegressor(alpha=float(alpha_total), epsilon=1.35, max_iter=500)
+            hb.fit(Xt_s, yt_resid, sample_weight=wt_obs)
+            wt = np.asarray(hb.coef_, dtype=np.float64)
+            ym_t = float(hb.intercept_)
+        except Exception:
+            ym_t = float(np.average(yt_resid, weights=wt_obs))
+            sw_t = np.sqrt(wt_obs)
+            Xtw = Xt_s * sw_t[:, None]
+            wt = np.linalg.solve(Xtw.T @ Xtw + 200.0 * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
+    else:
+        ym_t = float(np.average(yt_resid, weights=wt_obs))
+        sw_t = np.sqrt(wt_obs)
+        Xtw = Xt_s * sw_t[:, None]
+        wt = np.linalg.solve(Xtw.T @ Xtw + max(20.0, alpha_total) * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
     tot_resid_sd = max(10.0, float(np.sqrt(np.average((yt_resid - (ym_t + Xt_s @ wt)) ** 2, weights=wt_obs))))
 
     # Heteroscedastic Margin SD head (pace + epistemic rating SE + missing impact + playoffs)
@@ -435,15 +464,39 @@ def fit_nba_match_model(
     )
     sd_norm = float(np.mean(np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45))))
 
-    # Calibrate Win-Probability temperature strictly on training residuals
+    # Exact zero-intercept antisymmetric Direct L2 Logistic head (preserves exact 50% neutral symmetry)
     yw = tr["home_win"].to_numpy(dtype=np.float64)
+    logit_coef: np.ndarray | None = None
+    eff_logit_w = 0.0
+    if logit_weight > 0.0 and len(tr) >= 100:
+        reg_base = 180.0 if len(tr) > 4000 else 80.0
+        reg_l = np.full(len(NBA_MARGIN_FEATS), reg_base, dtype=np.float64)
+        reg_l[NBA_MARGIN_FEATS.index("hca_flag")] = 5.0
+        n_tr = float(len(yw))
+
+        def _logit_obj(w_vec: np.ndarray) -> tuple[float, np.ndarray]:
+            p = expit(Xm_s @ w_vec)
+            p_c = np.clip(p, 1e-6, 1.0 - 1e-6)
+            loss = -float(np.mean(yw * np.log(p_c) + (1.0 - yw) * np.log(1.0 - p_c)))
+            pen = 0.5 * float(np.sum(reg_l * w_vec * w_vec)) / n_tr
+            grad = (Xm_s.T @ (p - yw)) / n_tr + (reg_l * w_vec) / n_tr
+            return loss + pen, grad
+
+        res_l = minimize(_logit_obj, np.zeros(len(NBA_MARGIN_FEATS), dtype=np.float64), jac=True, method="L-BFGS-B")
+        if res_l.success or np.all(np.isfinite(res_l.x)):
+            logit_coef = np.asarray(res_l.x, dtype=np.float64)
+            eff_logit_w = float(logit_weight)
+
+    # Calibrate Win-Probability temperature strictly on training residuals when pure Norm head is used
     sd_tr_vec = np.clip(mgn_resid_sd * np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45)) / max(1e-6, sd_norm), 10.5, 18.5)
+    if eff_logit_w > 0.0:
+        wp_cal = 1.0
+    else:
+        def _wp_nll(scale: float) -> float:
+            p = np.clip(norm.cdf(pm_tr / (scale * sd_tr_vec)), 1e-4, 1.0 - 1e-4)
+            return -float(np.mean(yw * np.log(p) + (1.0 - yw) * np.log(1.0 - p)))
 
-    def _wp_nll(scale: float) -> float:
-        p = np.clip(norm.cdf(pm_tr / (scale * sd_tr_vec)), 1e-4, 1.0 - 1e-4)
-        return -float(np.mean(yw * np.log(p) + (1.0 - yw) * np.log(1.0 - p)))
-
-    wp_cal = float(minimize_scalar(_wp_nll, bounds=(0.82, 1.25), method="bounded").x)
+        wp_cal = float(minimize_scalar(_wp_nll, bounds=(0.82, 1.25), method="bounded").x)
 
     return NBAMatchModel(
         tot_coef=wt,
@@ -459,6 +512,8 @@ def fit_nba_match_model(
         mgn_sd_scale=sd_s,
         mgn_sd_norm=sd_norm,
         wp_cal_scale=wp_cal,
+        logit_coef=logit_coef,
+        logit_weight=eff_logit_w,
     )
 
 

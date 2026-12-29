@@ -7,6 +7,8 @@ Strictly causal, 100% market-free **Men's NBA & Women's WNBA** ratings, Dual-Tra
 - **Quick commands:**
   - Tests: `PYTHONPATH=src python -m pytest -v`
   - NBA match & player-prop multi-cut benchmark: `python scripts/benchmark_oos.py`
+  - Full `v8.0` 3-Family Props (`Ridge+LGBM+CatBoost`), `Normal-Gamma`/`NegBinHet` & OOS Logit-Blend Alpha Benchmark: `python scripts/benchmark_v8_full.py`
+  - NBA & WNBA `v8.0` DerSimonian–Laird `xShot`, Joint Passer Shot-Quality & 5v5 Gravity/Deterrence Skill Models: `python scripts/build_skill_ratings.py`
   - Full `v7.0` Zero-Hand-Picked-Weights Empirical Overhaul Locked OOS Benchmark + Calibration Audit: `python scripts/benchmark_v7_full.py`
   - Full `v6.0` NBA + WNBA Luck-Adjusted xRAPM, DARKO Opt-HL Props & Per-Cut Calibration Audit: `python scripts/benchmark_v6_full.py`
   - Full `v5.0` NBA + WNBA xRAPM, Bio/Hustle, T-60m Injury Parity & Conservation Props locked OOS benchmark: `python scripts/benchmark_v5_full.py`

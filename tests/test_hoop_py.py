@@ -229,7 +229,7 @@ def test_real_nba_e2e_oos_symmetry_parity_and_live() -> None:
 
     # Player props fast Ridge path for CI speed + T-24h zero-starter-leak parity check
     mp_oof = generate_oof_match_predictions(mdf)
-    fast_cfg = NBAPropConfig(use_lgbm=False)
+    fast_cfg = NBAPropConfig(use_lgbm=False, use_catboost=False)
     feat = build_causal_nba_player_features(pb, schedule=sc, config=fast_cfg, team_ratings=tr, match_preds=mp_oof)
     models_conf = fit_nba_player_prop_models(feat, train_max_season=2025, config=fast_cfg, mode="confirmed")
     ev = evaluate_nba_player_props_oos(models_conf, feat, test_min_season=2026)
@@ -322,3 +322,55 @@ Injury/Illness - Right Wrist
     lines = log_p.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
     assert '"lineups_confirmed":true' in lines[0]
+
+
+def test_v8_evaluation_normal_gamma_and_skill_models() -> None:
+    from hoop_py import (
+        calibration_diagnostics,
+        crps_normal_gamma,
+        dual_market_residual_xray,
+        estimate_eb_k_prior,
+        fit_oos_logit_blend,
+        predict_over_prob,
+        predict_over_prob_vec,
+    )
+
+    # Normal-Gamma monotonicity & bounds
+    p_lo = predict_over_prob(20.0, 6.0, 15.5, dist="normal_gamma")
+    p_mid = predict_over_prob(20.0, 6.0, 19.5, dist="normal_gamma")
+    p_hi = predict_over_prob(20.0, 6.0, 25.5, dist="normal_gamma")
+    assert 0.01 <= p_hi < p_mid < p_lo <= 0.99
+    pv = predict_over_prob_vec(np.array([20.0, 20.0]), np.array([6.0, 6.0]), np.array([15.5, 25.5]), dist="normal_gamma")
+    assert abs(pv[0] - p_lo) < 1e-9 and abs(pv[1] - p_hi) < 1e-9
+    c_ng = crps_normal_gamma(np.array([20.0, 22.0]), np.array([20.0, 20.0]), np.array([6.0, 6.0]), max_k=50)
+    assert np.all(np.isfinite(c_ng)) and np.all(c_ng > 0.0)
+
+    # DerSimonian-Laird EB k_prior recovery on synthetic known-variance groups
+    rng = np.random.default_rng(7)
+    n_g = np.full(200, 100.0)
+    true_tau = 0.08
+    true_sig = 0.80  # true k = 0.64 / 0.0064 = 100
+    g_means = rng.normal(0.0, true_tau, size=200) + rng.normal(0.0, true_sig / np.sqrt(n_g))
+    eb = estimate_eb_k_prior(g_means, n_g, true_sig ** 2)
+    assert 40.0 <= eb["k_prior"] <= 220.0
+
+    # Dual market-residual X-ray & calibration diagnostics
+    n = 300
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    df_x = pd.DataFrame({"x1": x1, "x2": x2})
+    pred = rng.normal(0.0, 5.0, size=n)
+    actual = pred + 1.5 * x1 + rng.normal(0.0, 3.0, size=n)
+    mkt = pred + 1.2 * x1 - 1.0 * x2 + rng.normal(0.0, 1.0, size=n)
+    xr = dual_market_residual_xray(actual, pred, df_x, ["x1", "x2"], market=mkt)
+    row_x1 = xr[xr["feature"] == "x1"].iloc[0]
+    row_x2 = xr[xr["feature"] == "x2"].iloc[0]
+    assert bool(row_x1["aligned"]) is True
+    assert bool(row_x2["aligned"]) is False
+
+    p_true = np.clip(1.0 / (1.0 + np.exp(-0.25 * pred)), 0.05, 0.95)
+    y_bin = (rng.random(n) < p_true).astype(float)
+    cal = calibration_diagnostics(y_bin, p_true)
+    assert cal["ll"] < 0.70 and 0.5 < cal["cal_slope"] < 1.6
+    bl = fit_oos_logit_blend(y_bin[:150], p_true[:150], np.full(150, 0.5), y_bin[150:], p_true[150:], np.full(150, 0.5))
+    assert bl["w_model"] > 0.5 and bl["oos_delta_vs_mkt"] < 0.0
