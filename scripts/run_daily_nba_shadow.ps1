@@ -14,4 +14,12 @@ $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $pythonExe) { $pythonExe = "C:\Python313\python.exe" }
 
 & $pythonExe "$repoDir\scripts\export_upcoming_nba.py" --sync --mode confirmed 2>&1 | Tee-Object -FilePath $logFile
-exit $LASTEXITCODE
+$ec = $LASTEXITCODE
+if ($ec -eq 0) {
+    try {
+        & $pythonExe "$repoDir\scripts\publish_r2_basketball.py" --upcoming-only 2>&1 | Tee-Object -FilePath $logFile -Append
+    } catch {
+        Write-Warning "R2 upcoming basketball publish failed: $_"
+    }
+}
+exit $ec
