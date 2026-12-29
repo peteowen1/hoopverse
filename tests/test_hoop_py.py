@@ -19,6 +19,7 @@ import pytest
 from hoop_py import (
     NBA_CACHE_DIR,
     NBAPropConfig,
+    append_shadow_slate_log,
     build_causal_nba_player_features,
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
@@ -30,6 +31,7 @@ from hoop_py import (
     fit_nba_player_prop_models,
     generate_oof_match_predictions,
     load_nba_cache,
+    parse_official_nba_injury_pdf_text,
     predict_over_prob,
     predict_spread_prob,
     predict_total_prob,
@@ -255,3 +257,68 @@ def test_real_nba_e2e_oos_symmetry_parity_and_live() -> None:
         assert slate["oos_proven"] is False
         assert slate["n_matches"] >= 1
         assert slate["n_players"] >= 10
+
+
+def test_official_nba_injury_pdf_parser_and_shadow_log(tmp_path) -> None:
+    sample_txt = """
+Injury Report: 12/28/26 05:00 PM
+Page 1 of 2
+Game Date
+Game Time
+Matchup
+Team
+Player Name
+Current Status
+Reason
+12/28/2026
+07:30 (ET)
+NOP@TOR
+Toronto Raptors
+Barnes, Scottie
+Out
+Injury/Illness - Right Knee Strain
+Battle, Jamison
+Questionable
+Injury/Illness - Left Ankle Sprain
+Boston Celtics
+Tatum, Jayson
+Probable
+Injury/Illness - Right Wrist
+"""
+    df = parse_official_nba_injury_pdf_text(sample_txt, report_url="https://example.test/report.pdf")
+    assert len(df) == 3
+    barnes = df[df["player_name"] == "Scottie Barnes"].iloc[0]
+    assert barnes["team"] == "TOR" and barnes["status"] == "OUT" and bool(barnes["is_out"]) is True
+    assert barnes["p_play"] < 0.01
+    battle = df[df["player_name"] == "Jamison Battle"].iloc[0]
+    assert battle["status"] == "QUESTIONABLE" and 0.40 <= battle["p_play"] <= 0.60 and bool(battle["is_out"]) is False
+    tatum = df[df["player_name"] == "Jayson Tatum"].iloc[0]
+    assert tatum["team"] == "BOS" and tatum["status"] == "PROBABLE" and tatum["p_play"] > 0.80
+
+    # Verify append-only shadow JSONL log
+    log_p = tmp_path / "shadow.jsonl"
+    fake_slate = {
+        "generated_at_utc": "2026-12-29T05:00:00Z",
+        "model_version": "v7.0",
+        "slate_date": "2026-12-29",
+        "nba_injury_report_label": "2026-12-28 05:00 PM ET",
+        "n_matches": 1,
+        "n_confirmed_matches": 1,
+        "n_players": 1,
+        "matches": [{
+            "game_id": "401910211", "away_team": "CHI", "home_team": "ATL",
+            "minutes_to_tipoff": 25.0, "lineups_confirmed": True,
+            "pred_margin": 3.2, "pred_margin_sd": 13.5, "p_home_win": 0.59, "pred_total": 228.5,
+            "home_out_players": ["Jalen Johnson"], "away_out_players": [],
+        }],
+        "player_props": [{
+            "game_id": "401910211", "team": "ATL", "athlete_id": "123", "player_name": "Trae Young",
+            "injury_status": "ACTIVE", "pred_minutes": 35.5,
+            "props": {"points": {"mean": 25.4, "sd": 6.8}, "pra": {"mean": 39.8, "sd": 8.9}},
+        }],
+    }
+    append_shadow_slate_log(fake_slate, log_p)
+    append_shadow_slate_log(fake_slate, log_p)
+    lines = log_p.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert '"lineups_confirmed":true' in lines[0]

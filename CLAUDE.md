@@ -22,6 +22,7 @@
 - `src/hoop_py/pbp.py` — Pre-event PBP parser, possession remaining-points target, spatial shot geometry, and offline closing-spread loader.
 - `src/hoop_py/epv.py` — Dual-Track Shot Expected Points (`xpts_geo` + `xpts_full`), canonical `epv_geo`, and 5-pillar Player EPV Credit Ledger.
 - `src/hoop_py/wpa.py` — Dual-Track Structural Win Probability (`wp_neutral` + `wp_full` with `0.5 * EPV` alternating-possession physics, exact mirror symmetry & monotonicity) and Fair Clutch WPA Ledger.
-- `src/hoop_py/live.py` & `scripts/export_upcoming_nba.py` — Live ESPN injury fetcher and upcoming slate exporter (`upcoming_nba_slate.json`).
+- `src/hoop_py/live.py` & `scripts/export_upcoming_nba.py` — Real-time T-30m confirmed starting-5 / active-inactive fetcher (Official NBA 15-min Injury Report PDF via `ak-static.cms.nba.com` + ESPN live `scoreboard`/`summary` tipoff & starters), full `v7.0` upcoming slate scorer (`upcoming_nba_slate.json`), and append-only shadow CLV logger (`shadow_slate_log.jsonl`).
+- `scripts/export_v7_leaderboards.py` — Exports NBA (`2027`) & WNBA (`2026`) `v7.0` `xRAPM` + `PBP EPV` + `Hustle/Matchup DRAPM` leaderboards (`.json` + `.csv`) into `C:\dev\local_odds_cache\{nba,wnba}\`.
 - `scripts/benchmark_oos.py`, `scripts/benchmark_pbp_epv_wpa.py`, `scripts/benchmark_v4_full.py`, `scripts/benchmark_v5_full.py`, `scripts/benchmark_v6_full.py` & `scripts/benchmark_v7_full.py` — Full multi-cut OOS benchmarks across NBA & WNBA (incl. per-cut calibration audits).
 - `tests/` — Pytest suite (`PYTHONPATH=src python -m pytest -v`).

@@ -101,6 +101,7 @@ class ShotDualTrackModel:
     geo_model: Any
     full_model: Any
     rookie_prior: float = -0.044
+    uses_opp_defense: bool = False
 
     def predict_geo(self, shots_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
         X = shots_df[list(XPTS_GEO_FEATS)].to_numpy(dtype=np.float64)
@@ -109,7 +110,7 @@ class ShotDualTrackModel:
         return p, p * pts_att
 
     def predict_full(self, shots_df: pd.DataFrame, p_geo: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        X_f = _shot_full_matrix(shots_df, p_geo)
+        X_f = _shot_full_matrix(shots_df, p_geo, include_opp_defense=self.uses_opp_defense)
         raw_margin = logit(np.clip(p_geo, 0.01, 0.99))
         delta = self.full_model.predict(X_f, raw_score=True)
         p_full = np.clip(expit(raw_margin + delta), 0.01, 0.99)
@@ -130,8 +131,8 @@ class EPVModel:
         return np.clip(self.model.predict(X), 0.10, 2.20)
 
 
-def _shot_full_matrix(shots_df: pd.DataFrame, p_geo: np.ndarray) -> np.ndarray:
-    return np.column_stack([
+def _shot_full_matrix(shots_df: pd.DataFrame, p_geo: np.ndarray, *, include_opp_defense: bool = False) -> np.ndarray:
+    cols = [
         logit(np.clip(p_geo, 0.01, 0.99)),
         shots_df["is_three"].to_numpy(dtype=np.float64),
         shots_df["is_rim"].to_numpy(dtype=np.float64),
@@ -141,7 +142,16 @@ def _shot_full_matrix(shots_df: pd.DataFrame, p_geo: np.ndarray) -> np.ndarray:
         shots_df["shooter_rim_oe"].to_numpy(dtype=np.float64),
         np.log1p(shots_df["shooter_n_shots"].to_numpy(dtype=np.float64)),
         shots_df["shooter_is_cold"].to_numpy(dtype=np.float64),
-    ])
+    ]
+    if include_opp_defense:
+        is_2 = 1.0 - shots_df["is_three"].to_numpy(dtype=np.float64)
+        is_r = shots_df["is_rim"].to_numpy(dtype=np.float64)
+        ox = shots_df["opp_xrapm_def"].to_numpy(dtype=np.float64) if "opp_xrapm_def" in shots_df.columns else np.zeros(len(shots_df))
+        od2 = shots_df["opp_dfg2"].to_numpy(dtype=np.float64) if "opp_dfg2" in shots_df.columns else np.zeros(len(shots_df))
+        om = shots_df["opp_mdef"].to_numpy(dtype=np.float64) if "opp_mdef" in shots_df.columns else np.zeros(len(shots_df))
+        oh = shots_df["opp_hustle_def"].to_numpy(dtype=np.float64) if "opp_hustle_def" in shots_df.columns else np.zeros(len(shots_df))
+        cols.extend([ox, od2, om, oh, is_r * od2, is_2 * ox])
+    return np.column_stack(cols)
 
 
 def add_causal_shooter_finishing_features(
@@ -238,6 +248,7 @@ def fit_shot_dual_track_model(
     *,
     league: str = "nba",
     train_max_season: int = 2025,
+    opp_defense_df: pd.DataFrame | None = None,
 ) -> tuple[ShotDualTrackModel, pd.DataFrame]:
     """Fit Track A (``xpts_geo``) and Track B (``xpts_full`` anchored on OOF Track A) strictly <= train_max_season.
 
@@ -298,12 +309,19 @@ def fit_shot_dual_track_model(
     else:
         emp_rookie_prior = -0.044
     shots_c = add_causal_shooter_finishing_features(shots, p_geo_oof, rookie_prior=emp_rookie_prior)
+    use_opp = opp_defense_df is not None and not opp_defense_df.empty
+    if use_opp:
+        shots_c["def_team"] = np.where(shots_c["is_home_off"] > 0.5, shots_c["away_team"], shots_c["home_team"])
+        keep_od = ["game_id", "team"] + [c for c in ("opp_xrapm_def", "opp_dfg2", "opp_mdef", "opp_hustle_def") if c in opp_defense_df.columns]
+        shots_c = shots_c.merge(opp_defense_df[keep_od], left_on=["game_id", "def_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+        for c in ("opp_xrapm_def", "opp_dfg2", "opp_mdef", "opp_hustle_def"):
+            shots_c[c] = shots_c[c].fillna(0.0) if c in shots_c.columns else 0.0
 
     # 3. Fit Track B residual head in log-odds space on training seasons (after 1st season warmup if available)
     tr_full_mask = shots_c["season"].to_numpy() <= train_max_season
     if len(tr_seasons) >= 2:
         tr_full_mask = tr_full_mask & (shots_c["shooter_n_shots"].to_numpy() >= 1.0)
-    X_full_tr = _shot_full_matrix(shots_c[tr_full_mask], shots_c.loc[tr_full_mask, "p_make_geo_oof"].to_numpy())
+    X_full_tr = _shot_full_matrix(shots_c[tr_full_mask], shots_c.loc[tr_full_mask, "p_make_geo_oof"].to_numpy(), include_opp_defense=use_opp)
     y_full_tr = shots_c.loc[tr_full_mask, "is_made_shot"].to_numpy(dtype=np.float64)
     init_margin_tr = logit(np.clip(shots_c.loc[tr_full_mask, "p_make_geo_oof"].to_numpy(), 0.01, 0.99))
 
@@ -339,7 +357,7 @@ def fit_shot_dual_track_model(
     }
     full_booster = lgb.train(params, dtrain, num_boost_round=120)
 
-    mdl = ShotDualTrackModel(league=league, geo_model=geo_model, full_model=full_booster, rookie_prior=round(emp_rookie_prior, 4))
+    mdl = ShotDualTrackModel(league=league, geo_model=geo_model, full_model=full_booster, rookie_prior=round(emp_rookie_prior, 4), uses_opp_defense=use_opp)
     p_full_all, xpts_full_all = mdl.predict_full(shots_c, shots_c["p_make_geo_oof"].to_numpy())
     shots_c["p_make_full"] = p_full_all
     shots_c["xpts_full"] = xpts_full_all
