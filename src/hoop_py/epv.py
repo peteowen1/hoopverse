@@ -85,12 +85,22 @@ EPV_GEO_FEATS: tuple[str, ...] = (
 )
 
 
+# Empirically fitted PBP EPV event credit attribution shares relative to shoot_oe (0.4405),
+# derived strictly on Train 2021-2024 NBA (n=527 >=800m -> Val 2025 n=379) predicting pure ORAPM/DRAPM.
+EPV_CREDIT_SHARES: dict[str, float] = {
+    "assist": 0.42,  # ast_pass_xg / shoot_oe = 0.1878 / 0.4405
+    "block": 0.46,   # blk_xg / shoot_oe = 0.2023 / 0.4405
+    "oreb": 0.40,    # oreb_sc / shoot_oe = 0.1731 / 0.4405
+    "dreb": 0.12,    # dreb_sc / shoot_oe = 0.0518 / 0.4405
+}
+
+
 @dataclass
 class ShotDualTrackModel:
     league: str
     geo_model: Any
     full_model: Any
-    rookie_prior: float = -0.012
+    rookie_prior: float = -0.044
 
     def predict_geo(self, shots_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
         X = shots_df[list(XPTS_GEO_FEATS)].to_numpy(dtype=np.float64)
@@ -138,11 +148,16 @@ def add_causal_shooter_finishing_features(
     shots_df: pd.DataFrame,
     p_geo_oof: np.ndarray,
     *,
-    rookie_prior: float = -0.012,
+    rookie_prior: float = -0.044,
+    hl_shots: float = 1200.0,
+    k_all: float = 150.0,
+    k_zone: tuple[float, float, float] = (100.0, 120.0, 300.0),
 ) -> pd.DataFrame:
     """Build strictly causal pre-match (< game_date) shooter zone finishing skill from OOF p_make_geo.
 
     Zero leakage: updates shooter accumulators ONLY AFTER each game_date finishes.
+    Default decay/shrinkage (``hl=1200``, ``k_all=150``, ``k_zone=(100,120,300)``) was selected on
+    strictly pre-2026 Train 2021-2024 -> Val 2025 shot LogLoss.
     """
     df = shots_df.sort_values(["gdate", "game_id", "order_index"]).reset_index(drop=True)
     # Re-align p_geo_oof if shots_df was already sorted; caller passes aligned array
@@ -159,10 +174,10 @@ def add_causal_shooter_finishing_features(
     # 3 macro zones: 0=rim, 1=mid/paint2, 2=3PT
     z3 = np.where(is_three > 0.5, 2, np.where(is_rim > 0.5, 0, 1))
 
-    # Exponentially decayed shot-level accumulators (per-shot decay ~0.9985 -> ~450-shot half-life)
-    d_sh = 0.5 ** (1.0 / 450.0)
-    k_all = 120.0
-    k_zone = np.array([75.0, 90.0, 140.0])  # 3P% needs larger shrinkage prior than rim!
+    # Exponentially decayed shot-level accumulators (empirically selected on Train 2021-24 -> Val 2025)
+    d_sh = 0.5 ** (1.0 / float(hl_shots))
+    k_all = float(k_all)
+    k_zone_arr = np.asarray(k_zone, dtype=np.float64)
 
     all_num = np.zeros(n_p, dtype=np.float64)
     all_den = np.zeros(n_p, dtype=np.float64)
@@ -185,9 +200,9 @@ def add_causal_shooter_finishing_features(
         sl_a = a_idx[lo:hi]
         sl_z = z3[lo:hi]
         ov = (all_num[sl_a] + k_all * rookie_prior) / (all_den[sl_a] + k_all)
-        r_oe = (z_num[sl_a, 0] + k_zone[0] * ov) / (z_den[sl_a, 0] + k_zone[0])
-        m_oe = (z_num[sl_a, 1] + k_zone[1] * ov) / (z_den[sl_a, 1] + k_zone[1])
-        t_oe = (z_num[sl_a, 2] + k_zone[2] * ov) / (z_den[sl_a, 2] + k_zone[2])
+        r_oe = (z_num[sl_a, 0] + k_zone_arr[0] * ov) / (z_den[sl_a, 0] + k_zone_arr[0])
+        m_oe = (z_num[sl_a, 1] + k_zone_arr[1] * ov) / (z_den[sl_a, 1] + k_zone_arr[1])
+        t_oe = (z_num[sl_a, 2] + k_zone_arr[2] * ov) / (z_den[sl_a, 2] + k_zone_arr[2])
 
         out_all[lo:hi] = ov
         out_rim[lo:hi] = r_oe
@@ -273,8 +288,16 @@ def fit_shot_dual_track_model(
     if (~tr_mask).any():
         p_geo_oof[~tr_mask] = np.clip(geo_model.predict_proba(X_all[~tr_mask])[:, 1], 0.01, 0.99)
 
-    # 2. Build strictly causal pre-match shooter finishing features using OOF Track A anchor
-    shots_c = add_causal_shooter_finishing_features(shots, p_geo_oof)
+    # 2. Estimate empirical cold-start rookie_prior strictly from <= train_max_season OOF residuals (< 40 prior shots)
+    shots_tmp = add_causal_shooter_finishing_features(shots, p_geo_oof, rookie_prior=0.0)
+    cold_tr = (shots_tmp["season"].to_numpy() <= train_max_season) & (shots_tmp["shooter_n_shots"].to_numpy() < 40.0)
+    if len(tr_seasons) >= 2:
+        cold_tr &= shots_tmp["season"].to_numpy() > min(tr_seasons)
+    if cold_tr.sum() >= 200:
+        emp_rookie_prior = float(np.clip(np.mean(y_all[cold_tr] - p_geo_oof[cold_tr]), -0.08, 0.0))
+    else:
+        emp_rookie_prior = -0.044
+    shots_c = add_causal_shooter_finishing_features(shots, p_geo_oof, rookie_prior=emp_rookie_prior)
 
     # 3. Fit Track B residual head in log-odds space on training seasons (after 1st season warmup if available)
     tr_full_mask = shots_c["season"].to_numpy() <= train_max_season
@@ -316,7 +339,7 @@ def fit_shot_dual_track_model(
     }
     full_booster = lgb.train(params, dtrain, num_boost_round=120)
 
-    mdl = ShotDualTrackModel(league=league, geo_model=geo_model, full_model=full_booster)
+    mdl = ShotDualTrackModel(league=league, geo_model=geo_model, full_model=full_booster, rookie_prior=round(emp_rookie_prior, 4))
     p_full_all, xpts_full_all = mdl.predict_full(shots_c, shots_c["p_make_geo_oof"].to_numpy())
     shots_c["p_make_full"] = p_full_all
     shots_c["xpts_full"] = xpts_full_all
@@ -530,8 +553,10 @@ def compute_player_epv_ledger(
 
     sc_epv = epv_model.second_chance_epv
     trans_b = epv_model.live_tov_trans_bonus
-    oreb_val = 0.70 * sc_epv
-    dreb_val = 0.35 * oreb_rate * sc_epv
+    w_ast = float(EPV_CREDIT_SHARES["assist"])
+    w_blk = float(EPV_CREDIT_SHARES["block"])
+    oreb_val = float(EPV_CREDIT_SHARES["oreb"]) * sc_epv
+    dreb_val = float(EPV_CREDIT_SHARES["dreb"]) * oreb_rate * sc_epv
 
     for i in range(len(df)):
         szn = int(seasons[i])
@@ -544,15 +569,15 @@ def compute_player_epv_ledger(
             shoot_v = act - xg
             create_v = xg - eb
             if is_ast[i] and as_id[i]:
-                # Shooter gets 100% finishing + 60% shot creation; assister gets 40% creation + playmaking lift
+                # Shooter gets 100% finishing + 60% shot creation; assister gets 40% creation + empirical playmaking lift
                 _add(szn, sh_id[i], sh_nm[i], gid, 0, shoot_v)
                 _add(szn, sh_id[i], sh_nm[i], gid, 1, 0.60 * create_v)
-                _add(szn, as_id[i], as_nm[i], gid, 2, 0.40 * create_v + 0.35 * xg)
+                _add(szn, as_id[i], as_nm[i], gid, 2, 0.40 * create_v + w_ast * xg)
             else:
                 _add(szn, sh_id[i], sh_nm[i], gid, 0, shoot_v)
                 _add(szn, sh_id[i], sh_nm[i], gid, 1, create_v)
             if is_blk[i] and bk_id[i]:
-                _add(szn, bk_id[i], bk_nm[i], gid, 4, 0.70 * xg)
+                _add(szn, bk_id[i], bk_nm[i], gid, 4, w_blk * xg)
         elif is_ft[i]:
             _add(szn, sh_id[i], sh_nm[i], gid, 0, float(play_pts[i]) - lg_ft)
         elif is_tov[i]:

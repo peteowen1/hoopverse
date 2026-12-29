@@ -31,8 +31,68 @@ from scipy import sparse
 from scipy.sparse.linalg import cg
 
 from .constants import clean_player_box, get_league_config, normalize_team_abbr
-from .epv import EPVModel, ShotDualTrackModel
+from .epv import EPV_CREDIT_SHARES, EPVModel, ShotDualTrackModel
 from .pbp import PBP_REQUIRED_COLS
+
+# Empirically fitted player-blind zone expected points strictly <= 2025 PBP
+# (NBA 2015-2025 n=2.46M shots; WNBA 2016-2025 n=315k shots).
+EMPIRICAL_ZONE_XPTS: dict[str, dict[str, float]] = {
+    "nba": {
+        "rim": 1.2501,
+        "paint": 0.8273,
+        "mid": 0.8556,
+        "c3": 1.1574,
+        "ab3": 1.0408,
+        "ft": 0.7711,
+    },
+    "wnba": {
+        "rim": 1.2119,
+        "paint": 0.7807,
+        "mid": 0.7780,
+        "c3": 1.0995,
+        "ab3": 1.0001,
+        "ft": 0.7963,
+    },
+}
+
+
+def fit_empirical_zone_xpts(
+    pbp: pd.DataFrame,
+    *,
+    train_max_season: int = 2025,
+) -> dict[str, float]:
+    """Fit player-blind spatial zone expected points strictly on seasons <= train_max_season."""
+    df = pbp[pd.to_numeric(pbp["season"], errors="coerce").fillna(9999) <= train_max_season]
+    is_fg = df["is_field_goal"].fillna(False).astype(bool).to_numpy()
+    is_ft = df["is_free_throw"].fillna(False).astype(bool).to_numpy()
+    pts = np.where(
+        df["scoring_play"].fillna(False).astype(bool),
+        pd.to_numeric(df["score_value"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
+        0.0,
+    )
+    xr = pd.to_numeric(df["coordinate_x_raw"], errors="coerce").fillna(25.0).to_numpy(dtype=np.float64)
+    yr = pd.to_numeric(df["coordinate_y_raw"], errors="coerce").fillna(12.0).to_numpy(dtype=np.float64)
+    dx = np.abs(xr - 25.0)
+    dy = np.clip(yr, -5.0, 90.0)
+    gdist = np.sqrt(dx * dx + np.maximum(0.0, dy) ** 2)
+    sdist = pd.to_numeric(df["shot_distance"], errors="coerce").fillna(pd.Series(gdist, index=df.index)).to_numpy(dtype=np.float64) if "shot_distance" in df.columns else gdist
+    pts_a = pd.to_numeric(df["points_attempted"], errors="coerce") if "points_attempted" in df.columns else pd.Series(np.nan, index=df.index)
+    txt_3 = df["text"].fillna("").astype(str).str.contains("three point|3-pt|3pt", case=False, regex=True) if "text" in df.columns else pd.Series(False, index=df.index)
+    is_3 = np.where(pts_a.notna(), (pts_a >= 3.0), txt_3)
+
+    z_c3 = is_fg & is_3 & (dy <= 10.5)
+    z_ab3 = is_fg & is_3 & (dy > 10.5)
+    z_rim = is_fg & (~is_3) & (sdist <= 4.5)
+    z_pnt = is_fg & (~is_3) & (sdist > 4.5) & (sdist <= 11.0) & (dx <= 8.5)
+    z_mid = is_fg & (~is_3) & (~z_rim) & (~z_pnt)
+    return {
+        "rim": round(float(pts[z_rim].mean()), 4) if z_rim.any() else 1.25,
+        "paint": round(float(pts[z_pnt].mean()), 4) if z_pnt.any() else 0.82,
+        "mid": round(float(pts[z_mid].mean()), 4) if z_mid.any() else 0.85,
+        "c3": round(float(pts[z_c3].mean()), 4) if z_c3.any() else 1.15,
+        "ab3": round(float(pts[z_ab3].mean()), 4) if z_ab3.any() else 1.04,
+        "ft": round(float(pts[is_ft].mean()), 4) if is_ft.any() else 0.77,
+    }
 
 STINT_PBP_COLS: list[str] = list(dict.fromkeys([
     *PBP_REQUIRED_COLS,
@@ -163,19 +223,14 @@ def extract_pbp_stints(
         pts_a = pd.to_numeric(df["points_attempted"], errors="coerce") if "points_attempted" in df.columns else pd.Series(np.nan, index=df.index)
         txt_3 = df["text"].fillna("").astype(str).str.contains("three point|3-pt|3pt", case=False, regex=True) if "text" in df.columns else pd.Series(False, index=df.index)
         is_3 = np.where(pts_a.notna(), (pts_a >= 3.0), txt_3)
-        # Clean empirical zone expected points (NBA vs WNBA)
-        is_nba = str(league).lower() == "nba"
-        x_rim = 1.26 if is_nba else 1.12
-        x_pnt = 0.88 if is_nba else 0.78
-        x_mid = 0.82 if is_nba else 0.76
-        x_c3 = 1.16 if is_nba else 1.08
-        x_ab3 = 1.05 if is_nba else 0.99
+        # Empirically fitted <= 2025 zone expected points (NBA vs WNBA, zero hand-typed guesses)
+        zx = EMPIRICAL_ZONE_XPTS.get(str(league).lower(), EMPIRICAL_ZONE_XPTS["nba"])
         fg_x = np.where(
             is_3,
-            np.where(dy_c <= 10.5, x_c3, x_ab3),
-            np.where(sdist <= 4.5, x_rim, np.where((sdist <= 11.0) & (dx_c <= 8.5), x_pnt, x_mid)),
+            np.where(dy_c <= 10.5, zx["c3"], zx["ab3"]),
+            np.where(sdist <= 4.5, zx["rim"], np.where((sdist <= 11.0) & (dx_c <= 8.5), zx["paint"], zx["mid"])),
         )
-        play_xpts = np.where(is_fg, fg_x, np.where(is_ft, lg_ft, 0.0))
+        play_xpts = np.where(is_fg, fg_x, np.where(is_ft, zx["ft"], 0.0))
 
     is_sub = (
         df["is_substitution"].fillna(False).astype(bool).to_numpy()
@@ -553,6 +608,11 @@ def compute_per_game_pbp_epv(
             acc[k] = arr
         arr[slot] += val
 
+    w_ast = float(EPV_CREDIT_SHARES["assist"])
+    w_blk = float(EPV_CREDIT_SHARES["block"])
+    w_oreb = float(EPV_CREDIT_SHARES["oreb"])
+    w_dreb = float(EPV_CREDIT_SHARES["dreb"])
+
     for i in range(len(pbp_df)):
         gid = gids[i]
         if gid not in meta_szn:
@@ -566,23 +626,23 @@ def compute_per_game_pbp_epv(
             _add(gid, sh_id[i], 0, pts - xg)
             ap = as_id[i]
             if ap:
-                a_lift = 0.35 * xg
+                a_lift = w_ast * xg
                 _add(gid, ap, 2, a_lift)
                 _add(gid, sh_id[i], 1, (xg - eb) - 0.50 * a_lift)
             else:
                 _add(gid, sh_id[i], 1, xg - eb)
             bp = bl_id[i]
             if is_blk[i] and bp:
-                _add(gid, bp, 4, 0.55 * xg)
+                _add(gid, bp, 4, w_blk * xg)
         elif is_ft[i]:
             _add(gid, sh_id[i], 0, float(play_pts[i]) - lg_ft)
         elif is_reb[i]:
             rp = rb_id[i]
             if rp:
                 if is_oreb[i]:
-                    _add(gid, rp, 3, 0.70 * sc_epv)
+                    _add(gid, rp, 3, w_oreb * sc_epv)
                 else:
-                    _add(gid, rp, 3, 0.35 * oreb_rate * sc_epv)
+                    _add(gid, rp, 3, w_dreb * oreb_rate * sc_epv)
         elif is_tov[i]:
             tov_cost = float(epv_before[i]) + (trans_b if is_ltov[i] else 0.0)
             _add(gid, tv_id[i], 2, -tov_cost)

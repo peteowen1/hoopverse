@@ -23,6 +23,7 @@ from .constants import (
     normalize_team_abbr,
 )
 from .epv import (
+    EPV_CREDIT_SHARES,
     EPV_GEO_FEATS,
     XPTS_GEO_FEATS,
     EPVModel,
@@ -95,6 +96,7 @@ from .player_props import (
     predict_over_prob_vec,
 )
 from .rapm import (
+    EMPIRICAL_ZONE_XPTS,
     STINT_PBP_COLS,
     XRAPMConfig,
     build_causal_pbp_epv_player_ratings,
@@ -102,12 +104,15 @@ from .rapm import (
     build_causal_xrapm_ratings,
     compute_per_game_pbp_epv,
     extract_pbp_stints,
+    fit_empirical_zone_xpts,
     load_or_extract_pbp_stints,
 )
 from .ratings import (
+    EMPIRICAL_SPM_SPECS,
     TeamRatingConfig,
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
+    fit_empirical_game_margin_spm,
 )
 from .wpa import (
     DualTrackWPModel,
@@ -158,11 +163,15 @@ __all__ = [
     "parse_pretipoff_injury_reports",
     "calibrate_injury_status_probs",
     "build_pretipoff_team_roster_strength",
+    "EMPIRICAL_SPM_SPECS",
     "TeamRatingConfig",
+    "fit_empirical_game_margin_spm",
     "build_causal_team_ratings",
     "build_causal_player_impact_and_roster",
+    "EMPIRICAL_ZONE_XPTS",
     "STINT_PBP_COLS",
     "XRAPMConfig",
+    "fit_empirical_zone_xpts",
     "extract_pbp_stints",
     "load_or_extract_pbp_stints",
     "compute_per_game_pbp_epv",
@@ -195,6 +204,7 @@ __all__ = [
     "prepare_pbp_events",
     "load_prepared_pbp",
     "load_offline_closing_spreads",
+    "EPV_CREDIT_SHARES",
     "XPTS_GEO_FEATS",
     "EPV_GEO_FEATS",
     "ShotDualTrackModel",

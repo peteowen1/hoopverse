@@ -131,9 +131,9 @@ MIN_FEATS: tuple[str, ...] = MIN_FEATS_CONFIRMED
 
 @dataclass(frozen=True)
 class NBAPropConfig:
-    fast_hl: float = 5.0
-    slow_hl: float = 20.0
-    career_hl: float = 60.0
+    fast_hl: float = 3.0       # log-spaced fast role-shift HL (WF-tuned 2024-25: 3 -> 10/18 -> 25 -> 80)
+    slow_hl: float = 25.0      # log-spaced slow HL
+    career_hl: float = 80.0    # log-spaced career HL
     opt_fast_hl: float = 10.0  # DARKO optimal HL for minutes, FGA, 3PA, USG, AST (fitted 2019-24 -> Val25)
     opt_med_hl: float = 18.0   # DARKO optimal HL for PTS, REB, 3PM, PRA, FTA
     fg2_eff_hl: float = 60.0   # DARKO optimal 2P% shooting efficiency HL (k=75 shots)
@@ -1011,7 +1011,7 @@ def build_causal_nba_player_features(
                         st = last_st.get(pid)
                         if st is None or st[0] != tm or st[3] < max(10.0, rot_cut - 2.0):
                             continue
-                        pp = inj_map.get((day_i, tm, st[1]), 0.97)
+                        pp = inj_map.get((day_i, tm, st[1]), 0.928)
                         wm = pp * st[2]
                         sums[0] += wm
                         sums[1] += wm * st[4]
