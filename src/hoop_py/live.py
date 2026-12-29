@@ -577,12 +577,25 @@ def score_upcoming_nba_slate(
         if not live_unstarted.empty:
             upcoming = live_unstarted
 
-    # Build recent active rotation pool per team (last 10 games so returning stars aren't missed!)
+    # Build realistic active rotation pool per team matching real-game ~8.5-9.0 active rotation players:
+    # keep players who played in the team's last 3 games, PLUS any returning core player (>=18m avg
+    # in the last 10 games) so returning stars are never missed without inflating conservation denominators
+    # with 12-15 deep-bench / waived / DNP-CD players!
     tm_recent_players: dict[str, pd.DataFrame] = {}
     for team, grp in pb_hist[~pb_hist["dnp"]].groupby("team"):
-        last_gids = set(grp.sort_values("gdate")["game_id"].drop_duplicates().tail(10))
-        sub = grp[grp["game_id"].isin(last_gids)].sort_values("gdate").groupby("athlete_id").tail(1)
-        tm_recent_players[str(team)] = sub[["athlete_id", "athlete_display_name", "athlete_position_abbreviation"]].copy()
+        g_ordered = grp.sort_values("gdate")["game_id"].drop_duplicates()
+        last10_gids = set(g_ordered.tail(10))
+        last3_gids = set(g_ordered.tail(3))
+        sub10 = grp[grp["game_id"].isin(last10_gids)]
+        avg_min10 = sub10.groupby("athlete_id")["minutes"].mean()
+        played_last3 = set(sub10[sub10["game_id"].isin(last3_gids)]["athlete_id"].astype(str).unique())
+        sub = sub10.sort_values("gdate").groupby("athlete_id").tail(1).copy()
+        sub["in_active_rot"] = sub["athlete_id"].astype(str).isin(played_last3) | (
+            sub["athlete_id"].map(avg_min10).fillna(0.0) >= 18.0
+        )
+        tm_recent_players[str(team)] = sub[
+            ["athlete_id", "athlete_display_name", "athlete_position_abbreviation", "in_active_rot"]
+        ].copy()
 
     first_up_date = upcoming["gdate"].min()
     upcoming_1 = upcoming[upcoming["gdate"] == first_up_date].copy()
@@ -625,6 +638,8 @@ def score_upcoming_nba_slate(
                 pos = str(pr.athlete_position_abbreviation)
                 is_out = (aid in out_aids) or ((ta, pnorm) in out_team_names) or (pnorm in conf_in)
                 is_st = (pnorm in conf_st) and (not is_out)
+                in_rot = bool(getattr(pr, "in_active_rot", True)) or is_st
+                is_dnp_row = is_out or (not in_rot)
                 st_str = inj_status_by_aid.get(aid) or inj_status_by_tn.get((ta, pnorm), "ACTIVE")
                 if is_out:
                     out_list[ta].append(pname)
@@ -635,9 +650,9 @@ def score_upcoming_nba_slate(
                     "athlete_id": aid, "athlete_display_name": pname,
                     "athlete_position_abbreviation": pos,
                     "team_abbreviation": ta, "opponent_team_abbreviation": oa, "home_away": ha,
-                    "starter": is_st, "did_not_play": is_out,
-                    "reason": "INJURY_REPORT" if is_out else "",
-                    "minutes": 0.0 if is_out else 20.0,
+                    "starter": is_st, "did_not_play": is_dnp_row,
+                    "reason": "INJURY_REPORT" if is_out else ("COACHES_DECISION" if not in_rot else ""),
+                    "minutes": 0.0 if is_dnp_row else 20.0,
                     "points": 0.0, "rebounds": 0.0, "offensive_rebounds": 0.0, "defensive_rebounds": 0.0,
                     "assists": 0.0, "steals": 0.0, "blocks": 0.0, "turnovers": 0.0, "fouls": 0.0,
                     "plus_minus": 0.0, "field_goals_made": 0.0, "field_goals_attempted": 0.0,
@@ -755,8 +770,12 @@ def score_upcoming_nba_slate(
         & (feat_all["min_ewma_slow"] >= 14.0)
     ].copy()
 
-    # Use confirmed head for games with confirmed T-30m starters, pre_lineup otherwise
-    any_confirmed = any(m["lineups_confirmed"] for m in up_meta.values())
+    # Route strictly PER-GAME: ONLY use the confirmed-starter head (`pm_conf`) on games where
+    # live ESPN starting-5 lineups are actually confirmed (`lineups_confirmed == True`)!
+    # Unconfirmed games MUST always use `pm_pre` (`mode="pre_lineup"`, starter_rate_fast/slow)
+    # so healthy starters aren't treated as benched (`is_starter = 0.0`) before T-30m!
+    conf_gids = {g for g, mt in up_meta.items() if mt["lineups_confirmed"]}
+    use_conf_any = (mode != "pre_lineup") and bool(conf_gids)
     pm_pre = (
         prop_models
         if (prop_models is not None and prop_models.mode == "pre_lineup")
@@ -767,24 +786,16 @@ def score_upcoming_nba_slate(
         if (prop_models is not None and prop_models.mode == "confirmed")
         else (
             fit_nba_player_prop_models(feat_hist, train_max_season=max_hist_szn, train_min_season=max(2019, min_fit_szn), config=prop_config, mode="confirmed")
-            if (any_confirmed or mode == "confirmed")
+            if use_conf_any
             else None
         )
     )
 
-    if mode == "confirmed" and pm_conf is not None:
-        pred_up = pm_conf.predict_frame(feat_up)
-        pm_active = pm_conf
-    elif any_confirmed and pm_conf is not None:
-        conf_gids = {g for g, mt in up_meta.items() if mt["lineups_confirmed"]}
+    pred_up = pm_pre.predict_frame(feat_up)
+    if use_conf_any and pm_conf is not None:
         m_c = feat_up["game_id"].isin(conf_gids)
-        pred_up = pm_pre.predict_frame(feat_up)
         if m_c.any():
             pred_up.loc[m_c] = pm_conf.predict_frame(feat_up.loc[m_c])
-        pm_active = pm_pre
-    else:
-        pred_up = pm_pre.predict_frame(feat_up)
-        pm_active = pm_pre
 
     for c in pred_up.columns:
         feat_up[c] = pred_up[c].to_numpy()
@@ -822,11 +833,14 @@ def score_upcoming_nba_slate(
         pnorm = _norm_name(pname)
         istatus = inj_status_by_aid.get(aid) or inj_status_by_tn.get((ta, pnorm), "ACTIVE")
         p_play = inj_pplay_by_tn.get((ta, pnorm), float(DEFAULT_STATUS_PLAY_PROB["UNLISTED"]))
+        gid_s = str(r.game_id)
+        row_confirmed = use_conf_any and (pm_conf is not None) and (gid_s in conf_gids)
+        pm_row = pm_conf if row_confirmed else pm_pre
         prop_cards: dict[str, Any] = {}
         for sp in NBA_PROPS:
             mu_v = float(getattr(r, f"pred_{sp}"))
             sd_v = float(getattr(r, f"pred_{sp}_sd"))
-            head = pm_active.stat_heads[sp]
+            head = pm_row.stat_heads[sp]
             c_line = max(0.5, float(np.floor(mu_v)) + 0.5)
             lines = sorted({max(0.5, c_line - 1.0), c_line, c_line + 1.0})
             prop_cards[sp] = {
@@ -839,13 +853,13 @@ def score_upcoming_nba_slate(
                     for ln in lines
                 },
             }
-        gid_s = str(r.game_id)
         props_out.append({
             "game_id": gid_s,
             "game_date": up_meta[gid_s]["game_date"],
             "game_date_time": up_meta[gid_s].get("game_date_time", ""),
             "minutes_to_tipoff": up_meta[gid_s].get("minutes_to_tipoff"),
             "lineups_confirmed": up_meta[gid_s]["lineups_confirmed"],
+            "prop_model_mode": "confirmed" if row_confirmed else "pre_lineup",
             "team": ta,
             "opponent": str(r.opponent),
             "is_home": bool(r.is_home > 0.5),
