@@ -1,5 +1,7 @@
 # `hoopverse` — Next Steps
 
-1. Wire live official NBA hourly injury report fetcher + daily `upcoming_nba_player_props.json` exporter into `betting` so `hub.inthegame.blog` scores Sportsbet/TAB/PointsBet NBA player props at 0% commission (especially late-scratch usage bumps!).
-2. Once Pete enables free **Basketball (Basic Plan)** at `historicdata.betfair.com`, pull `2024–2026` Betfair NBA `MATCH_ODDS` / `HANDICAP` / `COMBINED_TOTAL` and benchmark player-aggregated injury-adjusted Spreads & Totals strictly at real 6.0% AU Betfair commission.
-3. Add player-level on/off RAPM and exact Vegas closing spread/total blowout-minutes adjustment (stars sit Q4 in 15+ point blowouts).
+1. **Re-benchmark `v4.0` Player Props against Locked `2025` Betfair Historic Closing Prices (in `C:\dev\betting`):** Coordinate with the Betting session to score `v4.0` (`nbinom_het` + Hierarchical EB shrinkage + causal xRAPM + PBP EPV) on the locked `2025` slice of `betfair_nba_props_2024_2026.parquet` and check NBA `MATCH_ODDS` / `HANDICAP` / `COMBINED_TOTAL` Betfair Historic closing prices.
+2. **Wire `upcoming_nba_slate.json` + T-30m Confirmed Starting-5 Feed:** Add confirmed pre-tipoff starting-5 ingestion (RotoWire / NBA official lineup feed) so live slate pricing upgrades safely from `mode="pre_lineup"` (T-24h) to `mode="confirmed"` (T-30m) once Betfair/Sportsbet prop edge is OOS-proven (`oos_proven` remains `false` until then).
+3. **Close Early-Season Confirmation Gap (Rookies & Offseason Trades):** In `2027` confirmation (`n=478` early-season games), the closing-spread gap was `+0.0128 LL` vs `+0.0026 LL` across full-season `2026` — adding draft-pick / NCAA / international rookie priors and preseason-lineup priors will shrink early-season epistemic uncertainty.
+4. **Add Lineup-Specific Teammate On/Off Usage Elasticity in `player_props.py`:** Use our cached `487k` 5-on-5 NBA stints to estimate exact usage & assist-rate shifts when a specific high-usage teammate sits (e.g., exact on/off usage lift rather than positional averages).
+5. **Merge `dev -> main` PR** once Pete reviews `v4.0` (never pass `--delete-branch`).

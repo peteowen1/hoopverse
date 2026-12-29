@@ -1,13 +1,24 @@
-"""Strictly causal NBA player-level prop projection engine (Points, Rebounds, Assists, 3PM, PRA).
+"""Strictly causal NBA player-level prop projection engine v2 (Points, Rebounds, Assists, 3PM, PRA).
 
-Two-stage NBA physics architecture:
-  1. Causal Minutes model (multi-horizon EWMA minutes + starter flag + teammate-out minutes
-     redistribution + rest/back-to-back/3-in-4 fatigue + home/away).
-  2. Causal Per-Minute Rate models (PTS/min, REB/min, AST/min, 3PM/min) incorporating
-     teammate-out usage redistribution, game pace (team + opponent possessions), opponent
-     defensive rating & stat-allowed EB, B2B fatigue, and Denver/Utah high-altitude penalty.
+Two-stage NBA domain-physics architecture:
+  1. Causal Minutes model: OT-normalized multi-horizon minutes EWMA (fast/slow/career) +
+     minutes volatility + return-from-injury ramp + position-aware teammate-out minutes
+     redistribution (excluding healthy coach's-decision bench DNPs) + rest/B2B/3-in-4 +
+     Denver/Utah altitude + market-free match-model blowout risk (`|pred_margin|`) +
+     playoffs rotation tightening.
+  2. Causal Per-Minute Rate & Shot-Volume x Efficiency models: minutes-weighted per-minute
+     rates + sticky volume decomposition (`FGA/3PA/FTA/OREB/DREB/USG`) x shrunk shooting
+     efficiency (`2P%/3P%/FT%`) + shooting-luck reversion + true Dean Oliver team/opponent
+     pace + opponent positional defense (`G`/`F`/`C`) + Four Factors + coherent PRA blend
+     (`0.50 * (PTS + REB + AST) + 0.50 * PRA_direct`).
+  3. Hybrid Physics Ridge + 0.50x Regularized LightGBM Residual (strictly OOS-validated).
+  4. Dual-track lineup parity (`mode="confirmed"` T-30m vs `mode="pre_lineup"` T-24h).
+  5. Calibrated distributional heads: Negative Binomial (`nbinom`) for discrete/right-skewed
+     counting props (`points`, `rebounds`, `assists`, `fg3m`, `pra`) and Heteroscedastic
+     Normal for continuous `minutes`.
 
 Every feature is computed strictly from games with ``game_date < current_game_date``.
+100% market-free: zero bookmaker or Betfair prices enter features or training.
 """
 from __future__ import annotations
 
@@ -17,53 +28,108 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.optimize import minimize_scalar
+from scipy.stats import nbinom, norm
 
-HIGH_ALTITUDE_TEAMS: frozenset[str] = frozenset({"DEN", "UTA", "UTAH"})
+try:
+    import lightgbm as _lgb
+except Exception:  # pragma: no cover
+    _lgb = None
+
+from .constants import (
+    HIGH_ALTITUDE_TEAMS,
+    clean_player_box,
+    get_league_config,
+)
+from .ratings import (
+    N_TEAMS,
+    TEAM_IDX,
+    build_causal_team_ratings,
+)
 
 NBA_PROPS: tuple[str, ...] = ("points", "rebounds", "assists", "fg3m", "pra")
+POS_IDX: dict[str, int] = {"G": 0, "F": 1, "C": 2}
 
-MIN_FEATS: tuple[str, ...] = (
+MIN_FEATS_CONFIRMED: tuple[str, ...] = (
     "min_ewma_fast",
     "min_ewma_slow",
+    "min_ewma_career",
+    "min_sd_slow",
     "is_starter",
-    "starter_rate_ewma",
+    "starter_rate_fast",
+    "starter_rate_slow",
+    "days_since_player_last",
+    "returning_from_absence",
     "missing_team_min",
     "missing_team_usg",
+    "missing_same_pos_min",
+    "missing_same_pos_usg",
+    "missing_same_pos_starters",
+    "missing_other_pos_min",
+    "st_x_miss_sp_min",
+    "pred_abs_margin",
+    "pred_margin_signed",
+    "pred_total",
+    "st_x_blowout",
+    "st_x_playoffs",
+    "foul_pm_slow",
     "is_home",
     "is_b2b",
     "is_3in4",
     "days_rest_clip",
     "away_at_altitude",
+    "is_playoffs",
+    "xrapm_net",
+    "pbp_epv_pm",
 )
 
-STAT_FEATS: tuple[str, ...] = (
-    "base_proj_fast",
-    "base_proj_slow",
-    "pred_min",
-    "rate_ewma_fast",
-    "rate_ewma_slow",
-    "usg_ewma",
-    "is_starter",
+MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
+    "min_ewma_fast",
+    "min_ewma_slow",
+    "min_ewma_career",
+    "min_sd_slow",
+    "starter_rate_fast",
+    "starter_rate_slow",
+    "days_since_player_last",
+    "returning_from_absence",
     "missing_team_min",
     "missing_team_usg",
-    "expected_pace",
-    "opp_drtg_ewma",
-    "opp_stat_allow",
+    "missing_same_pos_min",
+    "missing_same_pos_usg",
+    "missing_same_pos_starters",
+    "missing_other_pos_min",
+    "pl_x_miss_sp_min",
+    "pred_abs_margin",
+    "pred_margin_signed",
+    "pred_total",
+    "pl_x_blowout",
+    "pl_x_playoffs",
+    "foul_pm_slow",
     "is_home",
     "is_b2b",
+    "is_3in4",
+    "days_rest_clip",
     "away_at_altitude",
-    "is_b2b_altitude",
+    "is_playoffs",
+    "xrapm_net",
+    "pbp_epv_pm",
 )
+
+# Backward-compatible export alias
+MIN_FEATS: tuple[str, ...] = MIN_FEATS_CONFIRMED
 
 
 @dataclass(frozen=True)
 class NBAPropConfig:
     fast_hl: float = 5.0
     slow_hl: float = 20.0
+    career_hl: float = 60.0
     prior_k_fast: float = 3.0
     prior_k_slow: float = 8.0
-    ridge_alpha: float = 80.0
+    ridge_alpha: float = 150.0
+    use_lgbm: bool = True
+    lgb_weight: float = 0.50
+    pra_sum_weight: float = 0.50
 
 
 @dataclass
@@ -73,10 +139,31 @@ class RidgeHead:
     feat_mu: np.ndarray
     feat_sd: np.ndarray
     resid_sd: float
+    lgb_model: Any = None
+    lgb_weight: float = 0.0
+    dist_type: str = "normal"  # "normal" or "nbinom"
+    nb_r: float | None = None
+    het_sd_coef: np.ndarray | None = None
+    het_sd_int: float = 0.0
+    het_sd_mu: np.ndarray | None = None
+    het_sd_scale: np.ndarray | None = None
+    het_sd_mult: float = 1.0
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         Xs = np.nan_to_num((X - self.feat_mu) / self.feat_sd, nan=0.0)
-        return np.maximum(0.0, self.intercept + Xs @ self.coef)
+        base = np.maximum(0.0, self.intercept + Xs @ self.coef)
+        if self.lgb_model is not None and self.lgb_weight > 0.0:
+            resid = self.lgb_model.predict(X)
+            return np.maximum(0.0, base + self.lgb_weight * resid)
+        return base
+
+    def predict_sd(self, pred_mu: np.ndarray, pred_min: np.ndarray, hist_sd: np.ndarray) -> np.ndarray:
+        if self.het_sd_coef is None or self.het_sd_mu is None or self.het_sd_scale is None:
+            return np.full_like(pred_mu, self.resid_sd, dtype=np.float64)
+        Xsd = _het_sd_matrix(pred_mu, pred_min, hist_sd)
+        Xs = np.nan_to_num((Xsd - self.het_sd_mu) / self.het_sd_scale, nan=0.0)
+        raw = np.exp(np.clip(self.het_sd_int + Xs @ self.het_sd_coef, -2.0, 3.5))
+        return np.clip(self.het_sd_mult * raw, 0.45, 22.0)
 
 
 @dataclass
@@ -84,290 +171,814 @@ class NBAPropModels:
     config: NBAPropConfig
     minutes_head: RidgeHead
     stat_heads: dict[str, RidgeHead]
+    mode: str = "confirmed"  # "confirmed" (T-30m) or "pre_lineup" (T-24h)
+
+    def predict_frame(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Return DataFrame of point predictions & distributional scales for every row in ``df``."""
+        m_cols = MIN_FEATS_CONFIRMED if self.mode == "confirmed" else MIN_FEATS_PRE_LINEUP
+        X_min = df[list(m_cols)].to_numpy(dtype=np.float64)
+        pred_min = np.clip(self.minutes_head.predict(X_min), 4.0, 44.0)
+        min_sd = self.minutes_head.predict_sd(pred_min, pred_min, df["min_sd_slow"].to_numpy(dtype=np.float64))
+
+        out: dict[str, np.ndarray] = {
+            "pred_minutes": pred_min,
+            "pred_minutes_sd": min_sd,
+        }
+        raw_preds: dict[str, np.ndarray] = {}
+        for prop in NBA_PROPS:
+            X_st = _stat_matrix(df, prop, pred_min, mode=self.mode)
+            raw_preds[prop] = self.stat_heads[prop].predict(X_st)
+
+        # Coherent PRA blend (strictly OOS-validated on 2024-2025 WF)
+        w_sum = self.config.pra_sum_weight
+        comp_sum = raw_preds["points"] + raw_preds["rebounds"] + raw_preds["assists"]
+        raw_preds["pra"] = w_sum * comp_sum + (1.0 - w_sum) * raw_preds["pra"]
+
+        for prop in NBA_PROPS:
+            mu = raw_preds[prop]
+            head = self.stat_heads[prop]
+            hsd = df[f"{prop}_hist_sd"].to_numpy(dtype=np.float64)
+            out[f"pred_{prop}"] = mu
+            out[f"pred_{prop}_sd"] = head.predict_sd(mu, pred_min, hsd)
+        return pd.DataFrame(out, index=df.index)
 
 
-class _OnlineEWMA:
-    """Exact O(1) exponentially weighted moving average with shrinkage prior (zero per-row numpy overhead)."""
-    __slots__ = ("decay", "num", "den", "n")
-
-    def __init__(self, hl: float) -> None:
-        self.decay = 0.5 ** (1.0 / hl)
-        self.num = 0.0
-        self.den = 0.0
-        self.n = 0
-
-    def value(self, prior: float, k: float) -> float:
-        if self.n == 0:
-            return prior
-        return (self.num + k * prior) / (self.den + k)
-
-    def update(self, x: float) -> None:
-        d = self.decay
-        self.num = d * self.num + x
-        self.den = d * self.den + 1.0
-        self.n += 1
+def _het_sd_matrix(pred_mu: np.ndarray, pred_min: np.ndarray, hist_sd: np.ndarray) -> np.ndarray:
+    return np.column_stack([
+        np.log1p(np.maximum(0.0, pred_mu)),
+        np.log1p(np.maximum(1.0, pred_min)),
+        np.log(np.maximum(0.4, hist_sd)),
+    ])
 
 
-def _fit_ridge(X: np.ndarray, y: np.ndarray, alpha: float) -> RidgeHead:
+def _fit_ridge_core(X: np.ndarray, y: np.ndarray, alpha: float) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
     mu = np.nanmean(X, axis=0)
     sd = np.maximum(1e-6, np.nanstd(X, axis=0))
     Xs = np.nan_to_num((X - mu) / sd, nan=0.0)
     ym = float(np.mean(y))
-    A = Xs.T @ Xs + alpha * np.eye(Xs.shape[1])
+    A = Xs.T @ Xs + alpha * np.eye(X.shape[1])
     w = np.linalg.solve(A, Xs.T @ (y - ym))
-    pred = np.maximum(0.0, ym + Xs @ w)
-    rsd = float(np.std(y - pred))
-    return RidgeHead(coef=w, intercept=ym, feat_mu=mu, feat_sd=sd, resid_sd=max(0.5, rsd))
+    return w, ym, mu, sd
 
 
-def predict_over_prob(pred_mu: float, pred_sd: float, line: float) -> float:
-    """Return P(stat > line) under calibrated normal approximation (clipped to [0.01, 0.99])."""
+def _fit_prop_head(
+    X: np.ndarray,
+    y: np.ndarray,
+    pred_min: np.ndarray,
+    hist_sd: np.ndarray,
+    *,
+    alpha: float,
+    use_lgbm: bool,
+    lgb_weight: float,
+    dist_type: str,
+) -> RidgeHead:
+    w, ym, mu, sd = _fit_ridge_core(X, y, alpha=alpha)
+    Xs = np.nan_to_num((X - mu) / sd, nan=0.0)
+    base_pred = np.maximum(0.0, ym + Xs @ w)
+
+    lgb_model = None
+    eff_w = 0.0
+    if use_lgbm and lgb_weight > 0.0 and _lgb is not None and len(y) >= 400:
+        lgb_model = _lgb.LGBMRegressor(
+            n_estimators=220,
+            learning_rate=0.035,
+            num_leaves=23,
+            min_child_samples=80,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=2.0,
+            reg_lambda=15.0,
+            n_jobs=4,
+            random_state=42,
+            verbose=-1,
+        )
+        lgb_model.fit(X, y - base_pred)
+        eff_w = float(lgb_weight)
+
+    # Use Ridge residuals (uninflated by tree in-sample fit) to calibrate variance & NegBin dispersion
+    resid = y - base_pred
+    rsd = max(0.5, float(np.std(resid)))
+
+    # Fit heteroscedastic scale head on Ridge residuals
+    Xsd = _het_sd_matrix(base_pred, pred_min, hist_sd)
+    y_log_e = np.log(np.abs(resid) + 0.5)
+    w_sd, ym_sd, mu_sd, s_sd = _fit_ridge_core(Xsd, y_log_e, alpha=120.0)
+    Xsd_s = np.nan_to_num((Xsd - mu_sd) / s_sd, nan=0.0)
+    raw_sd = np.exp(np.clip(ym_sd + Xsd_s @ w_sd, -2.0, 3.5))
+    sd_mult = float(np.sqrt(np.mean((resid / np.maximum(0.25, raw_sd)) ** 2)))
+
+    nb_r: float | None = None
+    if dist_type in ("nbinom", "nbinom_het"):
+        # Fast MLE for NegBin dispersion r on integer counts y given mean base_pred
+        y_int = np.round(np.maximum(0.0, y))
+        m_clip = np.maximum(0.08, base_pred)
+        # Subsample up to 25k rows deterministically for millisecond MLE speed
+        if len(y_int) > 25000:
+            step = max(1, len(y_int) // 25000)
+            y_sub, m_sub = y_int[::step], m_clip[::step]
+        else:
+            y_sub, m_sub = y_int, m_clip
+
+        def _nb_nll(r_val: float) -> float:
+            p_nb = r_val / (r_val + m_sub)
+            return -float(np.mean(nbinom.logpmf(y_sub, r_val, p_nb)))
+
+        nb_r = float(minimize_scalar(_nb_nll, bounds=(1.2, 80.0), method="bounded").x)
+
+    return RidgeHead(
+        coef=w,
+        intercept=ym,
+        feat_mu=mu,
+        feat_sd=sd,
+        resid_sd=rsd,
+        lgb_model=lgb_model,
+        lgb_weight=eff_w,
+        dist_type=dist_type,
+        nb_r=nb_r,
+        het_sd_coef=w_sd,
+        het_sd_int=ym_sd,
+        het_sd_mu=mu_sd,
+        het_sd_scale=s_sd,
+        het_sd_mult=sd_mult,
+    )
+
+
+def predict_over_prob(
+    pred_mu: float,
+    pred_sd: float,
+    line: float,
+    *,
+    dist: str = "normal",
+    nb_r: float | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
+) -> float:
+    """Return P(stat > line) clipped to ``clip_bounds``.
+
+    Supports:
+      - ``"nbinom_het"``: Player-specific heteroscedastic Negative Binomial where dispersion
+        ``r_i = clip(mu^2 / max(0.35, sd^2 - mu), 1.2, 80.0)`` adapts to star vs bench variance.
+      - ``"nbinom"``: Global-dispersion Negative Binomial using ``nb_r``.
+      - ``"normal"``: Heteroscedastic Normal CDF.
+    """
+    lo_c, hi_c = clip_bounds
+    if dist == "nbinom_het":
+        m = max(0.05, float(pred_mu))
+        sd = max(0.4, float(pred_sd))
+        var_h = max(m + 0.35, sd * sd)
+        r = float(np.clip((m * m) / (var_h - m), 1.2, 80.0))
+        p_nb = r / (r + m)
+        k_int = float(np.floor(float(line)))
+        return float(np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c))
+    if dist == "nbinom" and nb_r is not None and nb_r > 0.0:
+        m = max(0.05, float(pred_mu))
+        r = float(nb_r)
+        p_nb = r / (r + m)
+        k_int = float(np.floor(float(line)))
+        return float(np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c))
     sd = max(0.4, float(pred_sd))
-    return float(np.clip(1.0 - norm.cdf((float(line) - float(pred_mu)) / sd), 0.01, 0.99))
+    return float(np.clip(1.0 - norm.cdf((float(line) - float(pred_mu)) / sd), lo_c, hi_c))
+
+
+def predict_over_prob_vec(
+    pred_mu: np.ndarray,
+    pred_sd: np.ndarray,
+    line: np.ndarray,
+    *,
+    dist: str = "normal",
+    nb_r: float | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
+) -> np.ndarray:
+    """Vectorized P(stat > line) clipped to ``clip_bounds``."""
+    lo_c, hi_c = clip_bounds
+    if dist == "nbinom_het":
+        m = np.maximum(0.05, pred_mu)
+        sd = np.maximum(0.4, pred_sd)
+        var_h = np.maximum(m + 0.35, sd * sd)
+        r = np.clip((m * m) / (var_h - m), 1.2, 80.0)
+        p_nb = r / (r + m)
+        k_int = np.floor(line)
+        return np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c)
+    if dist == "nbinom" and nb_r is not None and nb_r > 0.0:
+        m = np.maximum(0.05, pred_mu)
+        r = float(nb_r)
+        p_nb = r / (r + m)
+        k_int = np.floor(line)
+        return np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c)
+    sd = np.maximum(0.4, pred_sd)
+    return np.clip(1.0 - norm.cdf((line - pred_mu) / sd), lo_c, hi_c)
 
 
 def build_causal_nba_player_features(
     player_box: pd.DataFrame,
     team_box: pd.DataFrame | None = None,
+    schedule: pd.DataFrame | None = None,
     config: NBAPropConfig | None = None,
+    *,
+    league: str = "nba",
+    team_ratings: pd.DataFrame | None = None,
+    match_preds: pd.DataFrame | None = None,
+    player_xrapm: pd.DataFrame | None = None,
+    pbp_epv_ratings: pd.DataFrame | None = None,
+    team_xrapm: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build strictly causal pre-tipoff NBA player-game features (game_date < current_game_date)."""
+    """Build strictly causal pre-tipoff NBA or WNBA player-game features (game_date < current_game_date)."""
     cfg = config or NBAPropConfig()
-    pb = player_box.copy()
-    pb["gdate"] = pd.to_datetime(pb["game_date"]).dt.normalize()
-    pb = pb[pb["gdate"].notna()].copy()
-    # Regular season + playoffs only (drop All-Star / preseason if present)
-    if "season_type" in pb.columns:
-        pb = pb[pd.to_numeric(pb["season_type"], errors="coerce").isin([2, 3])].copy()
+    lcfg = get_league_config(league)
+    teams_sorted = tuple(sorted(lcfg["teams"]))
+    team_idx_map = {t: i for i, t in enumerate(teams_sorted)}
+    n_teams = len(teams_sorted)
+    alt_teams = lcfg["high_altitude_teams"]
+    min_prior = float(lcfg["min_prior"])
+    absent_cut = float(lcfg["min_absent_cut"])
+    p_ortg = float(lcfg["prior_ortg"])
+    p_pace = float(lcfg["prior_pace"])
+
+    pb = clean_player_box(player_box, schedule=schedule, league=league)
+
+    # Team causal opponent-adjusted pace, ORtg/DRtg, and Four Factors
+    tr_map: dict[tuple[str, str], tuple[float, ...]] = {}
+    if team_ratings is not None and not team_ratings.empty:
+        tr = team_ratings
+    elif team_box is not None and not team_box.empty:
+        tr = build_causal_team_ratings(team_box, schedule=schedule, league=league)
+    else:
+        tr = pd.DataFrame()
+
+    if not tr.empty:
+        for r in tr[
+            [
+                "game_id", "team", "pace_slow", "pace_fast", "ortg_slow", "drtg_slow",
+                "net_slow", "efg_def", "orb_def", "ftr_def", "tov_def",
+            ]
+        ].itertuples(index=False):
+            tr_map[(str(r.game_id), str(r.team))] = (
+                float(r.pace_slow), float(r.pace_fast), float(r.ortg_slow), float(r.drtg_slow),
+                float(r.net_slow), float(r.efg_def), float(r.orb_def), float(r.ftr_def), float(r.tov_def),
+            )
+
+    # Optional strictly-causal match-model game script lookup by (game_id, team)
+    mp_map: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+    if match_preds is not None and not match_preds.empty:
+        for r in match_preds[["game_id", "home_team", "away_team", "pred_total", "pred_margin"]].itertuples(index=False):
+            pt = float(r.pred_total)
+            pm = float(r.pred_margin)
+            hp = 0.5 * (pt + pm)
+            ap = 0.5 * (pt - pm)
+            mp_map[(str(r.game_id), str(r.home_team))] = (hp, ap, pt, pm)
+            mp_map[(str(r.game_id), str(r.away_team))] = (ap, hp, pt, -pm)
+
+    uniq_aids, aid_idx = np.unique(pb["athlete_id"].to_numpy(), return_inverse=True)
+    n_pl = len(uniq_aids)
+    pos_arr = pb["pos_bucket"].map(POS_IDX).to_numpy(dtype=np.int32)
+    tm_arr = pb["team"].map(team_idx_map).to_numpy(dtype=np.int32)
+    opp_arr = pb["opponent"].map(team_idx_map).to_numpy(dtype=np.int32)
+
+    gdates = pb["gdate"].to_numpy()
+    gdays = gdates.astype("datetime64[D]").astype(np.int64)
+    gids = pb["game_id"].to_numpy()
+    seasons = pb["season"].to_numpy(dtype=np.int32)
+    teams_str = pb["team"].to_numpy()
+    opps_str = pb["opponent"].to_numpy()
+    aids_str = pb["athlete_id"].to_numpy()
+    pnames = pb["athlete_display_name"].astype(str).to_numpy()
+
+    dnps = pb["dnp"].to_numpy(dtype=bool)
+    inj_dnps = pb["is_injury_dnp"].to_numpy(dtype=bool)
+    is_starter = pb["is_starter"].to_numpy(dtype=np.float64)
+    is_home = pb["is_home"].to_numpy(dtype=np.float64)
+    is_po = pb["is_playoffs"].to_numpy(dtype=np.float64)
+    is_pi = pb["is_play_in"].to_numpy(dtype=np.float64)
+    mins_raw = pb["minutes"].to_numpy(dtype=np.float64)
+    mins_48 = pb["minutes_48"].to_numpy(dtype=np.float64)
+
+    pts = pb["points"].to_numpy(dtype=np.float64)
+    reb = pb["rebounds"].to_numpy(dtype=np.float64)
+    oreb = pb["offensive_rebounds"].to_numpy(dtype=np.float64)
+    dreb = pb["defensive_rebounds"].to_numpy(dtype=np.float64)
+    ast = pb["assists"].to_numpy(dtype=np.float64)
+    fg3m = pb["fg3m"].to_numpy(dtype=np.float64)
+    fg3a = pb["fg3a"].to_numpy(dtype=np.float64)
+    fg2m = pb["fg2m"].to_numpy(dtype=np.float64)
+    fg2a = pb["fg2a"].to_numpy(dtype=np.float64)
+    fga = pb["field_goals_attempted"].to_numpy(dtype=np.float64)
+    ftm = pb["free_throws_made"].to_numpy(dtype=np.float64)
+    fta = pb["free_throws_attempted"].to_numpy(dtype=np.float64)
+    usg = pb["usg_proxy"].to_numpy(dtype=np.float64)
+    fouls = pb["fouls"].to_numpy(dtype=np.float64)
+    pra = pb["pra"].to_numpy(dtype=np.float64)
+
+    df = 0.5 ** (1.0 / cfg.fast_hl)
+    ds = 0.5 ** (1.0 / cfg.slow_hl)
+    dc = 0.5 ** (1.0 / cfg.career_hl)
+    d_eff = 0.5 ** (1.0 / 45.0)
+    d_opp = 0.5 ** (1.0 / 15.0)
+    kf = cfg.prior_k_fast
+    ks = cfg.prior_k_slow
+
+    n_games = np.zeros(n_pl, dtype=np.int32)
+    last_played_day = np.full(n_pl, -1, dtype=np.int64)
+    last_pos = np.full(n_pl, 1, dtype=np.int32)
+
+    min_f_n = np.zeros(n_pl); min_f_d = np.zeros(n_pl)
+    min_s_n = np.zeros(n_pl); min_s_d = np.zeros(n_pl); min_sq_s_n = np.zeros(n_pl)
+    min_c_n = np.zeros(n_pl); min_c_d = np.zeros(n_pl)
+    st_f_n = np.zeros(n_pl); st_f_d = np.zeros(n_pl)
+    st_s_n = np.zeros(n_pl); st_s_d = np.zeros(n_pl)
+
+    wmin_f = np.zeros(n_pl); wmin_s = np.zeros(n_pl); wmin_c = np.zeros(n_pl)
+    stat_f = np.zeros((n_pl, 5)); stat_s = np.zeros((n_pl, 5)); stat_c = np.zeros((n_pl, 5))
+    stat_raw_s = np.zeros((n_pl, 5)); stat_raw_sq_s = np.zeros((n_pl, 5))
+    vol_f = np.zeros((n_pl, 8)); vol_s = np.zeros((n_pl, 8))
+    fg2_m_e = np.zeros(n_pl); fg2_a_e = np.zeros(n_pl)
+    fg3_m_e = np.zeros(n_pl); fg3_a_e = np.zeros(n_pl)
+    ft_m_e = np.zeros(n_pl); ft_a_e = np.zeros(n_pl)
+
+    opp_pos_stat = np.zeros((n_teams, 3, 5), dtype=np.float64)
+    opp_pos_min = np.zeros((n_teams, 3), dtype=np.float64)
+    opp_tot_stat = np.zeros((n_teams, 5), dtype=np.float64)
+    opp_tot_den = np.zeros(n_teams, dtype=np.float64)
+
+    tm_dates: list[list[int]] = [[] for _ in range(n_teams)]
+    tm_recent_roster: list[list[set[int]]] = [[] for _ in range(n_teams)]
+
+    prop_priors_pm = np.array(lcfg["prop_priors_pm"], dtype=np.float64)
+    opp_tot_priors = np.array(lcfg["opp_tot_priors"], dtype=np.float64)
+    pos_priors_pm = np.array([
+        [0.46, 0.13, 0.15, 0.07, 0.74],
+        [0.43, 0.19, 0.08, 0.05, 0.70],
+        [0.43, 0.28, 0.07, 0.02, 0.78],
+    ])
+
+    n_act = int((~dnps).sum())
+    # Pre-allocated flat arrays (zero inner-loop string formatting!)
+    out_gid = np.empty(n_act, dtype=object)
+    out_szn = np.empty(n_act, dtype=np.int32)
+    out_gdate = np.empty(n_act, dtype="datetime64[ns]")
+    out_aid = np.empty(n_act, dtype=object)
+    out_pname = np.empty(n_act, dtype=object)
+    out_team = np.empty(n_act, dtype=object)
+    out_opp = np.empty(n_act, dtype=object)
+    out_pos = np.empty(n_act, dtype=np.int32)
+    out_nprev = np.empty(n_act, dtype=np.int32)
+
+    # Scalar float features stored in a single 2D matrix [n_act, 61] for ultra-fast writes
+    SCALAR_NAMES: tuple[str, ...] = (
+        "is_starter", "starter_rate_fast", "starter_rate_slow",
+        "min_ewma_fast", "min_ewma_slow", "min_ewma_career", "min_sd_slow",
+        "days_since_player_last", "returning_from_absence",
+        "usg_pm_fast", "usg_pm_slow",
+        "fga_pm_fast", "fga_pm_slow", "fg3a_pm_fast", "fg3a_pm_slow", "fta_pm_fast", "fta_pm_slow",
+        "oreb_pm_slow", "dreb_pm_slow", "foul_pm_slow",
+        "fg2_pct_shrunk", "fg3_pct_shrunk", "ft_pct_shrunk",
+        "phys_pts_pm_fast", "phys_pts_pm_slow", "phys_fg3m_pm_fast", "phys_fg3m_pm_slow", "pts_luck_resid",
+        "missing_team_min", "missing_team_usg",
+        "missing_same_pos_min", "missing_same_pos_usg", "missing_same_pos_reb",
+        "missing_same_pos_ast", "missing_same_pos_fg3a", "missing_same_pos_starters", "missing_other_pos_min",
+        "expected_pace_slow", "expected_pace_fast",
+        "team_ortg_slow", "opp_drtg_slow", "opp_efg_def", "opp_orb_def", "opp_ftr_def", "opp_tov_def",
+        "pred_team_pts", "pred_opp_pts", "pred_total", "pred_margin_signed", "pred_abs_margin",
+        "is_home", "is_playoffs", "is_play_in", "is_b2b", "is_3in4", "days_rest_clip",
+        "away_at_altitude", "is_b2b_altitude",
+        "minutes", "points", "rebounds", "assists", "fg3m", "pra",
+    )
+    S_mat = np.empty((n_act, len(SCALAR_NAMES)), dtype=np.float64)
+    # 5-prop 2D output matrices (zero per-row f-string dict lookups!)
+    P_rf = np.empty((n_act, 5), dtype=np.float64)
+    P_rs = np.empty((n_act, 5), dtype=np.float64)
+    P_rc = np.empty((n_act, 5), dtype=np.float64)
+    P_raws = np.empty((n_act, 5), dtype=np.float64)
+    P_hsd = np.empty((n_act, 5), dtype=np.float64)
+    P_oa = np.empty((n_act, 5), dtype=np.float64)
+    P_opa = np.empty((n_act, 5), dtype=np.float64)
+
+    change_idx = np.flatnonzero(np.concatenate(([True], gdays[1:] != gdays[:-1], [True])))
+    cursor = 0
+    kf_m, ks_m, kc_m = 75.0, 220.0, 500.0
+
+    for b_i in range(len(change_idx) - 1):
+        lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
+        day_int = int(gdays[lo])
+
+        active_by_gt: dict[tuple[str, int], set[int]] = defaultdict(set)
+        inj_by_gt: dict[tuple[str, int], set[int]] = defaultdict(set)
+        for idx in range(lo, hi):
+            gt = (gids[idx], int(tm_arr[idx]))
+            p_i = int(aid_idx[idx])
+            if dnps[idx]:
+                if inj_dnps[idx]:
+                    inj_by_gt[gt].add(p_i)
+            else:
+                active_by_gt[gt].add(p_i)
+
+        miss_pos_by_gt: dict[tuple[str, int], np.ndarray] = {}
+        for gt, act_set in active_by_gt.items():
+            _, ti = gt
+            recent_pool: set[int] = set()
+            for rs in tm_recent_roster[ti][-6:]:
+                recent_pool |= rs
+            absent = (recent_pool | inj_by_gt[gt]) - act_set
+            arr = np.zeros((3, 6), dtype=np.float64)
+            for p_i in absent:
+                if min_f_d[p_i] <= 0.0:
+                    continue
+                em = min_f_n[p_i] / (min_f_d[p_i] + 0.5)
+                if em < absent_cut:
+                    continue
+                pb_i = int(last_pos[p_i])
+                wf = max(1.0, wmin_f[p_i])
+                eu = (vol_f[p_i, 6] / wf) * em if wmin_f[p_i] > 0.0 else 0.0
+                er = (stat_f[p_i, 1] / wf) * em if wmin_f[p_i] > 0.0 else 0.0
+                ea = (stat_f[p_i, 2] / wf) * em if wmin_f[p_i] > 0.0 else 0.0
+                e3 = (vol_f[p_i, 2] / wf) * em if wmin_f[p_i] > 0.0 else 0.0
+                est = 1.0 if (st_f_d[p_i] > 0.0 and (st_f_n[p_i] / st_f_d[p_i]) >= 0.55) else 0.0
+                arr[pb_i, 0] += em
+                arr[pb_i, 1] += eu
+                arr[pb_i, 2] += er
+                arr[pb_i, 3] += ea
+                arr[pb_i, 4] += e3
+                arr[pb_i, 5] += est
+            miss_pos_by_gt[gt] = arr
+
+        for idx in range(lo, hi):
+            if dnps[idx]:
+                continue
+            p_i = int(aid_idx[idx])
+            ti = int(tm_arr[idx])
+            oi = int(opp_arr[idx])
+            pb_i = int(pos_arr[idx])
+            gid = gids[idx]
+            ta_s = teams_str[idx]
+            oa_s = opps_str[idx]
+
+            pds = tm_dates[ti]
+            if pds:
+                d_rest = day_int - pds[-1]
+                b2b = 1.0 if d_rest == 1 else 0.0
+                g34 = 1.0 if sum(1 for d in pds[-5:] if 1 <= (day_int - d) <= 3) >= 2 else 0.0
+            else:
+                d_rest, b2b, g34 = 3, 0.0, 0.0
+
+            away_alt = 1.0 if (is_home[idx] < 0.5 and oa_s in alt_teams) else 0.0
+
+            # Hierarchical Empirical Bayes shrinkage (career -> prior, slow -> career, fast -> slow)
+            # Eliminates permanent downward shrinkage bias on 30+ min stars while smoothing rookies!
+            mc = (min_c_n[p_i] + 6.0 * min_prior) / (min_c_d[p_i] + 6.0)
+            ms = (min_s_n[p_i] + ks * mc) / (min_s_d[p_i] + ks)
+            mf = (min_f_n[p_i] + kf * ms) / (min_f_d[p_i] + kf)
+            if min_s_d[p_i] > 1.5:
+                m_mean = min_s_n[p_i] / min_s_d[p_i]
+                msd = float(np.sqrt(max(4.0, (min_sq_s_n[p_i] / min_s_d[p_i]) - m_mean * m_mean)))
+            else:
+                msd = 6.5
+
+            sts = (st_s_n[p_i] + 4.0 * 0.30) / (st_s_d[p_i] + 4.0)
+            stf = (st_f_n[p_i] + 2.5 * sts) / (st_f_d[p_i] + 2.5)
+            lp = last_played_day[p_i]
+            dsl = float(min(30, max(1, day_int - lp))) if lp >= 0 else 4.0
+            ret_abs = 1.0 if (lp >= 0 and 10 <= (day_int - lp) <= 90) else 0.0
+
+            wf, ws, wc = wmin_f[p_i], wmin_s[p_i], wmin_c[p_i]
+            kv_s = 120.0
+            fga_s = (vol_s[p_i, 0] + kv_s * 0.36) / (ws + kv_s)
+            fga_f = (vol_f[p_i, 0] + kf_m * fga_s) / (wf + kf_m)
+            fg2a_s = (vol_s[p_i, 1] + kv_s * 0.22) / (ws + kv_s)
+            fg2a_f = (vol_f[p_i, 1] + kf_m * fg2a_s) / (wf + kf_m)
+            fg3a_s = (vol_s[p_i, 2] + kv_s * 0.14) / (ws + kv_s)
+            fg3a_f = (vol_f[p_i, 2] + kf_m * fg3a_s) / (wf + kf_m)
+            fta_s = (vol_s[p_i, 3] + kv_s * 0.09) / (ws + kv_s)
+            fta_f = (vol_f[p_i, 3] + kf_m * fta_s) / (wf + kf_m)
+            oreb_s = (vol_s[p_i, 4] + kv_s * 0.045) / (ws + kv_s)
+            dreb_s = (vol_s[p_i, 5] + kv_s * 0.135) / (ws + kv_s)
+            usg_s = (vol_s[p_i, 6] + kv_s * 0.44) / (ws + kv_s)
+            usg_f = (vol_f[p_i, 6] + kf_m * usg_s) / (wf + kf_m)
+            foul_s = (vol_s[p_i, 7] + kv_s * 0.085) / (ws + kv_s)
+
+            fg2_p = (fg2_m_e[p_i] + 50.0 * 0.545) / (fg2_a_e[p_i] + 50.0)
+            fg3_p = (fg3_m_e[p_i] + 75.0 * 0.363) / (fg3_a_e[p_i] + 75.0)
+            ft_p = (ft_m_e[p_i] + 35.0 * 0.785) / (ft_a_e[p_i] + 35.0)
+
+            phys_pts_f = 2.0 * fg2a_f * fg2_p + 3.0 * fg3a_f * fg3_p + fta_f * ft_p
+            phys_pts_s = 2.0 * fg2a_s * fg2_p + 3.0 * fg3a_s * fg3_p + fta_s * ft_p
+            phys_fg3_f = fg3a_f * fg3_p
+            phys_fg3_s = fg3a_s * fg3_p
+
+            marr = miss_pos_by_gt[(gid, ti)]
+            m_tot_min = min(120.0, float(marr[:, 0].sum()))
+            m_tot_usg = min(60.0, float(marr[:, 1].sum()))
+            m_sp_min = min(90.0, float(marr[pb_i, 0]))
+            m_sp_usg = min(45.0, float(marr[pb_i, 1]))
+            m_sp_reb = min(25.0, float(marr[pb_i, 2]))
+            m_sp_ast = min(18.0, float(marr[pb_i, 3]))
+            m_sp_fg3a = min(18.0, float(marr[pb_i, 4]))
+            m_sp_st = min(3.0, float(marr[pb_i, 5]))
+            m_op_min = max(0.0, m_tot_min - m_sp_min)
+
+            tm_r = tr_map.get((gid, ta_s), (p_pace, p_pace, p_ortg, p_ortg, 0.0, 0.0, 0.0, 0.0, 0.0))
+            op_r = tr_map.get((gid, oa_s), (p_pace, p_pace, p_ortg, p_ortg, 0.0, 0.0, 0.0, 0.0, 0.0))
+            ep_s = 0.5 * (tm_r[0] + op_r[0])
+            ep_f = 0.5 * (tm_r[1] + op_r[1])
+
+            if (gid, ta_s) in mp_map:
+                pt_pts, po_pts, ptot, pm_s = mp_map[(gid, ta_s)]
+            else:
+                pt_pts = ep_s * (tm_r[2] + op_r[3] - p_ortg) / 100.0 + (1.3 if is_home[idx] > 0.5 else -1.3)
+                po_pts = ep_s * (op_r[2] + tm_r[3] - p_ortg) / 100.0 + (-1.3 if is_home[idx] > 0.5 else 1.3)
+                ptot = pt_pts + po_pts
+                pm_s = pt_pts - po_pts
+
+            # Vectorized 5-prop rates for player p_i (Hierarchical EB shrinkage: career -> prior, slow -> career, fast -> slow)
+            rc_v = (stat_c[p_i] + 180.0 * prop_priors_pm) / (wc + 180.0)
+            rs_v = (stat_s[p_i] + ks_m * rc_v) / (ws + ks_m)
+            rf_v = (stat_f[p_i] + kf_m * rs_v) / (wf + kf_m)
+            raw_s_v = (stat_raw_s[p_i] + 3.0 * rc_v * mc) / (min_s_d[p_i] + 3.0)
+            if min_s_d[p_i] > 1.5:
+                rm_v = stat_raw_s[p_i] / min_s_d[p_i]
+                hsd_v = np.sqrt(np.maximum(0.5, (stat_raw_sq_s[p_i] / min_s_d[p_i]) - rm_v * rm_v))
+            else:
+                hsd_v = np.array([5.5, 2.5, 1.8, 1.2, 7.0])
+            oa_v = (opp_tot_stat[oi] + 6.0 * opp_tot_priors) / (opp_tot_den[oi] + 6.0)
+            opa_v = (opp_pos_stat[oi, pb_i] + 600.0 * pos_priors_pm[pb_i]) / (opp_pos_min[oi, pb_i] + 600.0)
+
+            c = cursor
+            out_gid[c] = gid
+            out_szn[c] = seasons[idx]
+            out_gdate[c] = gdates[idx]
+            out_aid[c] = aids_str[idx]
+            out_pname[c] = pnames[idx]
+            out_team[c] = ta_s
+            out_opp[c] = oa_s
+            out_pos[c] = pb_i
+            out_nprev[c] = n_games[p_i]
+
+            S_mat[c] = (
+                is_starter[idx], stf, sts,
+                mf, ms, mc, msd,
+                dsl, ret_abs,
+                usg_f, usg_s,
+                fga_f, fga_s, fg3a_f, fg3a_s, fta_f, fta_s,
+                oreb_s, dreb_s, foul_s,
+                fg2_p, fg3_p, ft_p,
+                phys_pts_f, phys_pts_s, phys_fg3_f, phys_fg3_s, float(rf_v[0]) - phys_pts_f,
+                m_tot_min, m_tot_usg,
+                m_sp_min, m_sp_usg, m_sp_reb, m_sp_ast, m_sp_fg3a, m_sp_st, m_op_min,
+                ep_s, ep_f,
+                tm_r[2], op_r[3], op_r[5], op_r[6], op_r[7], op_r[8],
+                pt_pts, po_pts, ptot, pm_s, abs(pm_s),
+                is_home[idx], is_po[idx], is_pi[idx], b2b, g34, float(min(5, max(1, d_rest))),
+                away_alt, b2b * away_alt,
+                mins_raw[idx], pts[idx], reb[idx], ast[idx], fg3m[idx], pra[idx],
+            )
+            P_rf[c] = rf_v
+            P_rs[c] = rs_v
+            P_rc[c] = rc_v
+            P_raws[c] = raw_s_v
+            P_hsd[c] = hsd_v
+            P_oa[c] = oa_v
+            P_opa[c] = opa_v
+            cursor += 1
+
+        # Strictly post-game state updates ONLY AFTER gdate completes
+        opp_g_tot: dict[tuple[str, int], np.ndarray] = {}
+        opp_g_pos_stat: dict[tuple[str, int, int], np.ndarray] = {}
+        opp_g_pos_min: dict[tuple[str, int, int], float] = defaultdict(float)
+        seen_teams: set[int] = set()
+
+        for idx in range(lo, hi):
+            if dnps[idx]:
+                continue
+            p_i = int(aid_idx[idx])
+            ti = int(tm_arr[idx])
+            oi = int(opp_arr[idx])
+            pb_i = int(pos_arr[idx])
+            m = mins_raw[idx]
+            m48 = mins_48[idx]
+
+            n_games[p_i] += 1
+            last_played_day[p_i] = day_int
+            last_pos[p_i] = pb_i
+
+            min_f_n[p_i] = df * min_f_n[p_i] + m48
+            min_f_d[p_i] = df * min_f_d[p_i] + 1.0
+            min_s_n[p_i] = ds * min_s_n[p_i] + m48
+            min_s_d[p_i] = ds * min_s_d[p_i] + 1.0
+            min_sq_s_n[p_i] = ds * min_sq_s_n[p_i] + m48 * m48
+            min_c_n[p_i] = dc * min_c_n[p_i] + m48
+            min_c_d[p_i] = dc * min_c_d[p_i] + 1.0
+
+            st_f_n[p_i] = df * st_f_n[p_i] + is_starter[idx]
+            st_f_d[p_i] = df * st_f_d[p_i] + 1.0
+            st_s_n[p_i] = ds * st_s_n[p_i] + is_starter[idx]
+            st_s_d[p_i] = ds * st_s_d[p_i] + 1.0
+
+            wmin_f[p_i] = df * wmin_f[p_i] + m
+            wmin_s[p_i] = ds * wmin_s[p_i] + m
+            wmin_c[p_i] = dc * wmin_c[p_i] + m
+
+            svals = np.array([pts[idx], reb[idx], ast[idx], fg3m[idx], pra[idx]], dtype=np.float64)
+            stat_f[p_i] = df * stat_f[p_i] + svals
+            stat_s[p_i] = ds * stat_s[p_i] + svals
+            stat_c[p_i] = dc * stat_c[p_i] + svals
+            stat_raw_s[p_i] = ds * stat_raw_s[p_i] + svals
+            stat_raw_sq_s[p_i] = ds * stat_raw_sq_s[p_i] + svals * svals
+
+            vvals = np.array([fga[idx], fg2a[idx], fg3a[idx], fta[idx], oreb[idx], dreb[idx], usg[idx], fouls[idx]], dtype=np.float64)
+            vol_f[p_i] = df * vol_f[p_i] + vvals
+            vol_s[p_i] = ds * vol_s[p_i] + vvals
+
+            fg2_m_e[p_i] = d_eff * fg2_m_e[p_i] + fg2m[idx]
+            fg2_a_e[p_i] = d_eff * fg2_a_e[p_i] + fg2a[idx]
+            fg3_m_e[p_i] = d_eff * fg3_m_e[p_i] + fg3m[idx]
+            fg3_a_e[p_i] = d_eff * fg3_a_e[p_i] + fg3a[idx]
+            ft_m_e[p_i] = d_eff * ft_m_e[p_i] + ftm[idx]
+            ft_a_e[p_i] = d_eff * ft_a_e[p_i] + fta[idx]
+
+            gk = (gids[idx], oi)
+            if gk not in opp_g_tot:
+                opp_g_tot[gk] = svals.copy()
+            else:
+                opp_g_tot[gk] += svals
+
+            gpk = (gids[idx], oi, pb_i)
+            if gpk not in opp_g_pos_stat:
+                opp_g_pos_stat[gpk] = svals.copy()
+            else:
+                opp_g_pos_stat[gpk] += svals
+            opp_g_pos_min[gpk] += m
+            seen_teams.add(ti)
+
+        for (_, ti), act_set in active_by_gt.items():
+            tm_recent_roster[ti].append(act_set)
+        for ti in seen_teams:
+            tm_dates[ti].append(day_int)
+        for (_, oi), sv in opp_g_tot.items():
+            opp_tot_stat[oi] = d_opp * opp_tot_stat[oi] + sv
+            opp_tot_den[oi] = d_opp * opp_tot_den[oi] + 1.0
+        for (_, oi, pb_i), sv in opp_g_pos_stat.items():
+            opp_pos_stat[oi, pb_i] = d_opp * opp_pos_stat[oi, pb_i] + sv
+            opp_pos_min[oi, pb_i] = d_opp * opp_pos_min[oi, pb_i] + opp_g_pos_min[(_, oi, pb_i)]
+
+    data: dict[str, Any] = {
+        "game_id": out_gid,
+        "season": out_szn,
+        "gdate": out_gdate,
+        "athlete_id": out_aid,
+        "player_name": out_pname,
+        "team": out_team,
+        "opponent": out_opp,
+        "pos_bucket": out_pos,
+        "n_prev_games": out_nprev,
+    }
+    for j, col in enumerate(SCALAR_NAMES):
+        data[col] = S_mat[:, j]
+    for s_i, sp in enumerate(NBA_PROPS):
+        data[f"{sp}_rate_fast"] = P_rf[:, s_i]
+        data[f"{sp}_rate_slow"] = P_rs[:, s_i]
+        data[f"{sp}_rate_career"] = P_rc[:, s_i]
+        data[f"{sp}_raw_slow"] = P_raws[:, s_i]
+        data[f"{sp}_hist_sd"] = P_hsd[:, s_i]
+        data[f"{sp}_opp_allow"] = P_oa[:, s_i]
+        data[f"{sp}_opp_pos_allow"] = P_opa[:, s_i]
+
+    # Backward-compatible aliases & explicit interaction terms
+    df_out = pd.DataFrame(data)
+    df_out["starter_rate_ewma"] = df_out["starter_rate_fast"]
+    df_out["usg_ewma"] = df_out["usg_pm_fast"]
+    df_out["expected_pace"] = df_out["expected_pace_slow"]
+    df_out["opp_drtg_ewma"] = df_out["opp_drtg_slow"]
+    df_out["st_x_blowout"] = df_out["is_starter"] * df_out["pred_abs_margin"]
+    df_out["st_x_playoffs"] = df_out["is_starter"] * df_out["is_playoffs"]
+    df_out["st_x_miss_sp_min"] = (1.0 - df_out["is_starter"]) * df_out["missing_same_pos_min"]
+    df_out["pl_x_blowout"] = df_out["starter_rate_fast"] * df_out["pred_abs_margin"]
+    df_out["pl_x_playoffs"] = df_out["starter_rate_fast"] * df_out["is_playoffs"]
+    df_out["pl_x_miss_sp_min"] = (1.0 - df_out["starter_rate_fast"]) * df_out["missing_same_pos_min"]
+
+    # Optional strictly causal PBP EPV & Bayesian xRAPM player + opponent defense features
+    if pbp_epv_ratings is not None and not pbp_epv_ratings.empty:
+        ecols = ["game_id", "athlete_id", "pbp_shoot_oe_pm", "pbp_create_pm", "pbp_play_pm", "pbp_reb_pm", "pbp_epv_pm"]
+        df_out = df_out.merge(pbp_epv_ratings[[c for c in ecols if c in pbp_epv_ratings.columns]], on=["game_id", "athlete_id"], how="left")
+    if player_xrapm is not None and not player_xrapm.empty:
+        xcols = ["game_id", "athlete_id", "xrapm_off", "xrapm_def", "xrapm_net"]
+        df_out = df_out.merge(player_xrapm[[c for c in xcols if c in player_xrapm.columns]], on=["game_id", "athlete_id"], how="left")
+    if team_xrapm is not None and not team_xrapm.empty and "active_xrapm_def" in team_xrapm.columns:
+        opp_xr = team_xrapm[["game_id", "team", "active_xrapm_def"]].rename(
+            columns={"team": "opponent", "active_xrapm_def": "opp_active_xrapm_def"}
+        )
+        df_out = df_out.merge(opp_xr, on=["game_id", "opponent"], how="left")
 
     for c in (
-        "minutes", "points", "rebounds", "assists", "three_point_field_goals_made",
-        "field_goals_attempted", "free_throws_attempted", "turnovers",
+        "pbp_shoot_oe_pm", "pbp_create_pm", "pbp_play_pm", "pbp_reb_pm", "pbp_epv_pm",
+        "xrapm_off", "xrapm_def", "xrapm_net", "opp_active_xrapm_def",
     ):
-        pb[c] = pd.to_numeric(pb[c], errors="coerce").fillna(0.0) if c in pb.columns else 0.0
-    pb["fg3m"] = pb["three_point_field_goals_made"]
-    pb["pra"] = pb["points"] + pb["rebounds"] + pb["assists"]
-    pb["usg_proxy"] = pb["field_goals_attempted"] + 0.44 * pb["free_throws_attempted"] + pb["turnovers"]
-    pb["is_starter"] = pb["starter"].fillna(False).astype(bool).astype(float) if "starter" in pb.columns else 0.0
-    pb["dnp"] = (
-        pb["did_not_play"].fillna(False).astype(bool) | (pb["minutes"] <= 0.0)
-        if "did_not_play" in pb.columns
-        else (pb["minutes"] <= 0.0)
-    )
-    pb["is_home"] = (pb["home_away"].astype(str).str.lower() == "home").astype(float)
-    pb["team_abbr"] = pb["team_abbreviation"].astype(str).str.upper()
-    pb["opp_abbr"] = pb["opponent_team_abbreviation"].astype(str).str.upper()
-    pb["athlete_id"] = pb["athlete_id"].astype(str)
-    pb["game_id"] = pb["game_id"].astype(str)
-    pb = pb.sort_values(["gdate", "game_id", "athlete_id"]).reset_index(drop=True)
-
-    # Pre-index team-game pace (possessions) & opponent score allowed from team_box
-    tb_poss: dict[tuple[str, str], tuple[float, float]] = {}
-    if team_box is not None and not team_box.empty:
-        tb = team_box.copy()
-        tb["game_id"] = tb["game_id"].astype(str)
-        tb["team_abbr"] = tb["team_abbreviation"].astype(str).str.upper()
-        poss_c = "sc_poss" if "sc_poss" in tb.columns else None
-        for r in tb[["game_id", "team_abbr", "opponent_team_score"] + ([poss_c] if poss_c else [])].itertuples(index=False):
-            p_val = float(getattr(r, poss_c)) if (poss_c and pd.notna(getattr(r, poss_c)) and float(getattr(r, poss_c)) > 60.0) else 99.0
-            opp_pts = float(r.opponent_team_score) if pd.notna(r.opponent_team_score) else 113.0
-            tb_poss[(r.game_id, r.team_abbr)] = (p_val, opp_pts)
-
-    # Strictly causal O(1) online expanding states (updated ONLY AFTER each game_date finishes!)
-    f_hl, s_hl = cfg.fast_hl, cfg.slow_hl
-    kf, ks = cfg.prior_k_fast, cfg.prior_k_slow
-
-    def _new_pstate() -> dict[str, Any]:
-        st: dict[str, Any] = {
-            "n": 0,
-            "min_f": _OnlineEWMA(f_hl), "min_s": _OnlineEWMA(s_hl),
-            "st_f": _OnlineEWMA(f_hl), "usg_pm_f": _OnlineEWMA(f_hl), "usg_f": _OnlineEWMA(f_hl),
-        }
-        for s in NBA_PROPS:
-            st[f"{s}_pm_f"] = _OnlineEWMA(f_hl)
-            st[f"{s}_pm_s"] = _OnlineEWMA(s_hl)
-            st[f"{s}_raw_s"] = _OnlineEWMA(s_hl)
-        return st
-
-    p_state: dict[str, dict[str, Any]] = defaultdict(_new_pstate)
-    last_min: dict[str, float] = {}
-    last_usg: dict[str, float] = {}
-    tm_dates: dict[str, list[pd.Timestamp]] = defaultdict(list)
-    tm_pace: dict[str, _OnlineEWMA] = defaultdict(lambda: _OnlineEWMA(12.0))
-    tm_drtg: dict[str, _OnlineEWMA] = defaultdict(lambda: _OnlineEWMA(15.0))
-    opp_stat_hist: dict[str, dict[str, _OnlineEWMA]] = defaultdict(
-        lambda: {s: _OnlineEWMA(15.0) for s in NBA_PROPS}
-    )
-
-    # Map each team -> active roster seen in last ~6 games to detect missing rotation teammates even if absent from boxscore!
-    tm_recent_roster: dict[str, list[set[str]]] = defaultdict(list)
-
-    prop_priors = (
-        ("points", 0.44, 113.5),
-        ("rebounds", 0.18, 44.0),
-        ("assists", 0.10, 26.0),
-        ("fg3m", 0.05, 13.0),
-        ("pra", 0.72, 183.5),
-    )
-
-    out_rows: list[dict[str, Any]] = []
-    for gdate, day_grp in pb.groupby("gdate", sort=True):
-        # Identify active players per (game_id, team_abbr) on gdate (known pre-tipoff via official NBA injury/active list!)
-        active_by_gt: dict[tuple[str, str], set[str]] = defaultdict(set)
-        dnp_by_gt: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for gid, ta, aid, is_dnp in zip(day_grp["game_id"], day_grp["team_abbr"], day_grp["athlete_id"], day_grp["dnp"]):
-            if is_dnp:
-                dnp_by_gt[(gid, ta)].add(aid)
-            else:
-                active_by_gt[(gid, ta)].add(aid)
-
-        # Compute missing rotation minutes & usage per (game_id, team_abbr) strictly from PRIOR player stats
-        miss_by_gt: dict[tuple[str, str], tuple[float, float]] = {}
-        for gt, act_set in active_by_gt.items():
-            _, ta = gt
-            recent_pool: set[str] = set()
-            for s in tm_recent_roster[ta][-6:]:
-                recent_pool |= s
-            absent = (recent_pool | dnp_by_gt[gt]) - act_set
-            m_min = sum(last_min.get(p, 0.0) for p in absent if last_min.get(p, 0.0) >= 12.0)
-            m_usg = sum(last_usg.get(p, 0.0) for p in absent if last_min.get(p, 0.0) >= 12.0)
-            miss_by_gt[gt] = (min(120.0, m_min), min(60.0, m_usg))
-
-        # Emit strictly causal pre-game rows for ACTIVE players on gdate
-        act_day = day_grp[~day_grp["dnp"]]
-        for r in act_day.itertuples(index=False):
-            aid = r.athlete_id
-            ta, oa = r.team_abbr, r.opp_abbr
-            st = p_state[aid]
-            n_prev = st["n"]
-
-            # Team rest & back-to-back fatigue
-            prev_ds = tm_dates[ta]
-            if prev_ds:
-                days_rest = int((gdate - prev_ds[-1]).days)
-                is_b2b = 1.0 if days_rest == 1 else 0.0
-                n_in_4 = sum(1 for d in prev_ds[-5:] if 1 <= (gdate - d).days <= 3)
-                is_3in4 = 1.0 if n_in_4 >= 2 else 0.0
-            else:
-                days_rest, is_b2b, is_3in4 = 3, 0.0, 0.0
-
-            away_alt = 1.0 if (r.is_home < 0.5 and oa in HIGH_ALTITUDE_TEAMS) else 0.0
-            m_min, m_usg = miss_by_gt[(r.game_id, ta)]
-
-            min_f = st["min_f"].value(18.0, kf)
-            min_s = st["min_s"].value(18.0, ks)
-            st_r = st["st_f"].value(0.30, kf)
-            usg_e = st["usg_pm_f"].value(0.42, kf)
-
-            pace_t = tm_pace[ta].value(99.0, 5.0)
-            pace_o = tm_pace[oa].value(99.0, 5.0)
-            exp_pace = 0.5 * (pace_t + pace_o)
-            opp_drtg = tm_drtg[oa].value(113.5, 6.0)
-            opp_st = opp_stat_hist[oa]
-
-            rec = {
-                "game_id": r.game_id,
-                "season": int(r.season),
-                "gdate": gdate,
-                "athlete_id": aid,
-                "player_name": str(r.athlete_display_name),
-                "team": ta,
-                "opponent": oa,
-                "n_prev_games": n_prev,
-                "is_starter": float(r.is_starter),
-                "starter_rate_ewma": st_r,
-                "min_ewma_fast": min_f,
-                "min_ewma_slow": min_s,
-                "usg_ewma": usg_e,
-                "missing_team_min": m_min,
-                "missing_team_usg": m_usg,
-                "expected_pace": exp_pace,
-                "opp_drtg_ewma": opp_drtg,
-                "is_home": float(r.is_home),
-                "is_b2b": is_b2b,
-                "is_3in4": is_3in4,
-                "days_rest_clip": float(min(5, max(1, days_rest))),
-                "away_at_altitude": away_alt,
-                "is_b2b_altitude": is_b2b * away_alt,
-                # Actual outcomes
-                "minutes": float(r.minutes),
-                "points": float(r.points),
-                "rebounds": float(r.rebounds),
-                "assists": float(r.assists),
-                "fg3m": float(r.fg3m),
-                "pra": float(r.pra),
-            }
-            for st_name, prior_pm, opp_prior in prop_priors:
-                rec[f"{st_name}_rate_fast"] = st[f"{st_name}_pm_f"].value(prior_pm, kf)
-                rec[f"{st_name}_rate_slow"] = st[f"{st_name}_pm_s"].value(prior_pm, ks)
-                rec[f"{st_name}_raw_slow"] = st[f"{st_name}_raw_s"].value(prior_pm * 18.0, ks)
-                rec[f"{st_name}_opp_allow"] = opp_st[st_name].value(opp_prior, 6.0)
-            out_rows.append(rec)
-
-        # Update strictly causal states ONLY AFTER gdate completes
-        opp_g_tot: dict[tuple[str, str], dict[str, float]] = defaultdict(lambda: defaultdict(float))
-        seen_teams_day: set[str] = set()
-        for r in act_day.itertuples(index=False):
-            aid = r.athlete_id
-            m_raw = float(r.minutes)
-            m_v = max(1.0, m_raw)
-            u_raw = float(r.usg_proxy)
-            st = p_state[aid]
-            st["n"] += 1
-            st["min_f"].update(m_raw)
-            st["min_s"].update(m_raw)
-            st["st_f"].update(float(r.is_starter))
-            st["usg_pm_f"].update(u_raw / m_v)
-            st["usg_f"].update(u_raw)
-            for st_name in NBA_PROPS:
-                val = float(getattr(r, st_name))
-                st[f"{st_name}_raw_s"].update(val)
-                st[f"{st_name}_pm_f"].update(val / m_v)
-                st[f"{st_name}_pm_s"].update(val / m_v)
-                opp_g_tot[(r.game_id, r.opp_abbr)][st_name] += val
-            # Direct non-double-shrunk rotation minutes & usage for missing-teammate accounting
-            last_min[aid] = st["min_f"].value(0.0, 0.5)
-            last_usg[aid] = st["usg_f"].value(0.0, 0.5)
-            seen_teams_day.add(r.team_abbr)
-
-        for gt, act_set in active_by_gt.items():
-            gid, ta = gt
-            tm_recent_roster[ta].append(set(act_set))
-            if gt in tb_poss:
-                pv, op = tb_poss[gt]
-                tm_pace[ta].update(pv)
-                tm_drtg[ta].update(op)
-        for ta in seen_teams_day:
-            tm_dates[ta].append(gdate)
-        for (_, oa), d_st in opp_g_tot.items():
-            ost = opp_stat_hist[oa]
-            for st_name, tot_v in d_st.items():
-                ost[st_name].update(tot_v)
-
-    return pd.DataFrame(out_rows)
+        df_out[c] = df_out[c].fillna(0.0) if c in df_out.columns else 0.0
+    return df_out
 
 
-def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray) -> np.ndarray:
+def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str = "confirmed") -> np.ndarray:
+    """Prop-specific physics feature matrix (zero cross-stat noise pollution)."""
     rf = df[f"{prop}_rate_fast"].to_numpy(dtype=np.float64)
     rs = df[f"{prop}_rate_slow"].to_numpy(dtype=np.float64)
+    rc = df[f"{prop}_rate_career"].to_numpy(dtype=np.float64)
+    st_f = df["is_starter" if mode == "confirmed" else "starter_rate_fast"].to_numpy(dtype=np.float64)
+    st_bo = df["st_x_blowout" if mode == "confirmed" else "pl_x_blowout"].to_numpy(dtype=np.float64)
+    pos = df["pos_bucket"].to_numpy(dtype=np.int32)
+
     cols = [
         pred_min * rf,
         pred_min * rs,
+        pred_min * rc,
         pred_min,
         rf,
         rs,
-        df["usg_ewma"].to_numpy(dtype=np.float64),
-        df["is_starter"].to_numpy(dtype=np.float64),
+        rc,
+        df["usg_pm_fast"].to_numpy(dtype=np.float64),
+        df["usg_pm_slow"].to_numpy(dtype=np.float64),
+        st_f,
         df["missing_team_min"].to_numpy(dtype=np.float64),
         df["missing_team_usg"].to_numpy(dtype=np.float64),
-        df["expected_pace"].to_numpy(dtype=np.float64),
-        df["opp_drtg_ewma"].to_numpy(dtype=np.float64),
+        df["missing_same_pos_min"].to_numpy(dtype=np.float64),
+        df["missing_same_pos_usg"].to_numpy(dtype=np.float64),
+        df["missing_same_pos_starters"].to_numpy(dtype=np.float64),
+        df["missing_other_pos_min"].to_numpy(dtype=np.float64),
+        df["expected_pace_slow"].to_numpy(dtype=np.float64),
+        df["expected_pace_fast"].to_numpy(dtype=np.float64),
+        df["opp_drtg_slow"].to_numpy(dtype=np.float64),
         df[f"{prop}_opp_allow"].to_numpy(dtype=np.float64),
+        pred_min * df[f"{prop}_opp_pos_allow"].to_numpy(dtype=np.float64),
+        df[f"{prop}_opp_pos_allow"].to_numpy(dtype=np.float64),
+        df["pred_team_pts"].to_numpy(dtype=np.float64),
+        df["pred_abs_margin"].to_numpy(dtype=np.float64),
+        st_bo,
         df["is_home"].to_numpy(dtype=np.float64),
         df["is_b2b"].to_numpy(dtype=np.float64),
         df["away_at_altitude"].to_numpy(dtype=np.float64),
         df["is_b2b_altitude"].to_numpy(dtype=np.float64),
+        df["is_playoffs"].to_numpy(dtype=np.float64),
+        (pos == 0).astype(np.float64),
+        (pos == 2).astype(np.float64),
     ]
+
+    if prop in ("points", "pra"):
+        cols.extend([
+            pred_min * df["phys_pts_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["phys_pts_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["fga_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["fg3a_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["fta_pm_slow"].to_numpy(dtype=np.float64),
+            df["fg2_pct_shrunk"].to_numpy(dtype=np.float64),
+            df["fg3_pct_shrunk"].to_numpy(dtype=np.float64),
+            df["ft_pct_shrunk"].to_numpy(dtype=np.float64),
+            df["pts_luck_resid"].to_numpy(dtype=np.float64),
+            df["opp_efg_def"].to_numpy(dtype=np.float64),
+            df["opp_ftr_def"].to_numpy(dtype=np.float64),
+            df["foul_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_shoot_oe_pm"].to_numpy(dtype=np.float64) / 48.0,
+            pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["xrapm_off"].to_numpy(dtype=np.float64),
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+        ])
+        if prop == "pra":
+            cols.extend([
+                pred_min * df["oreb_pm_slow"].to_numpy(dtype=np.float64),
+                pred_min * df["dreb_pm_slow"].to_numpy(dtype=np.float64),
+                df["missing_same_pos_reb"].to_numpy(dtype=np.float64),
+                df["missing_same_pos_ast"].to_numpy(dtype=np.float64),
+                pred_min * df["pbp_epv_pm"].to_numpy(dtype=np.float64) / 48.0,
+            ])
+    elif prop == "rebounds":
+        cols.extend([
+            pred_min * df["oreb_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["dreb_pm_slow"].to_numpy(dtype=np.float64),
+            df["missing_same_pos_reb"].to_numpy(dtype=np.float64),
+            df["opp_efg_def"].to_numpy(dtype=np.float64),
+            df["opp_orb_def"].to_numpy(dtype=np.float64),
+            df["foul_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_reb_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+        ])
+    elif prop == "assists":
+        cols.extend([
+            df["missing_same_pos_ast"].to_numpy(dtype=np.float64),
+            pred_min * df["fga_pm_slow"].to_numpy(dtype=np.float64),
+            df["opp_tov_def"].to_numpy(dtype=np.float64),
+            df["team_ortg_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_play_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["xrapm_off"].to_numpy(dtype=np.float64),
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+        ])
+    elif prop == "fg3m":
+        cols.extend([
+            pred_min * df["phys_fg3m_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["phys_fg3m_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["fg3a_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["fg3a_pm_slow"].to_numpy(dtype=np.float64),
+            df["fg3_pct_shrunk"].to_numpy(dtype=np.float64),
+            df["missing_same_pos_fg3a"].to_numpy(dtype=np.float64),
+            df["opp_efg_def"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_shoot_oe_pm"].to_numpy(dtype=np.float64) / 48.0,
+            pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+        ])
+
     return np.column_stack(cols)
 
 
@@ -375,22 +986,87 @@ def fit_nba_player_prop_models(
     feat_df: pd.DataFrame,
     *,
     train_max_season: int = 2025,
+    train_min_season: int | None = None,
     config: NBAPropConfig | None = None,
+    mode: str = "confirmed",
+    min_rotation_cut: float = 14.0,
 ) -> NBAPropModels:
     """Fit causal Minutes + 5 Player Prop models strictly on seasons <= train_max_season."""
+    if mode not in ("confirmed", "pre_lineup"):
+        raise ValueError(f"mode must be 'confirmed' or 'pre_lineup', got {mode!r}")
     cfg = config or NBAPropConfig()
-    tr = feat_df[(feat_df["season"] <= train_max_season) & (feat_df["n_prev_games"] >= 5) & (feat_df["min_ewma_slow"] >= 14.0)].copy()
-    X_min = tr[list(MIN_FEATS)].to_numpy(dtype=np.float64)
+    msk = (
+        (feat_df["season"] <= train_max_season)
+        & (feat_df["n_prev_games"] >= 5)
+        & (feat_df["min_ewma_slow"] >= min_rotation_cut)
+    )
+    if train_min_season is not None:
+        msk &= feat_df["season"] >= train_min_season
+    tr = feat_df[msk].copy()
+
+    m_cols = MIN_FEATS_CONFIRMED if mode == "confirmed" else MIN_FEATS_PRE_LINEUP
+    X_min = tr[list(m_cols)].to_numpy(dtype=np.float64)
     y_min = tr["minutes"].to_numpy(dtype=np.float64)
-    min_head = _fit_ridge(X_min, y_min, alpha=cfg.ridge_alpha)
+    min_hsd = tr["min_sd_slow"].to_numpy(dtype=np.float64)
+
+    min_head = _fit_prop_head(
+        X_min,
+        y_min,
+        tr["min_ewma_slow"].to_numpy(dtype=np.float64),
+        min_hsd,
+        alpha=cfg.ridge_alpha,
+        use_lgbm=cfg.use_lgbm,
+        lgb_weight=cfg.lgb_weight,
+        dist_type="normal",
+    )
     pred_min_tr = np.clip(min_head.predict(X_min), 4.0, 44.0)
 
     heads: dict[str, RidgeHead] = {}
     for prop in NBA_PROPS:
-        X_st = _stat_matrix(tr, prop, pred_min_tr)
+        X_st = _stat_matrix(tr, prop, pred_min_tr, mode=mode)
         y_st = tr[prop].to_numpy(dtype=np.float64)
-        heads[prop] = _fit_ridge(X_st, y_st, alpha=cfg.ridge_alpha)
-    return NBAPropModels(config=cfg, minutes_head=min_head, stat_heads=heads)
+        hsd = tr[f"{prop}_hist_sd"].to_numpy(dtype=np.float64)
+        heads[prop] = _fit_prop_head(
+            X_st,
+            y_st,
+            pred_min_tr,
+            hsd,
+            alpha=cfg.ridge_alpha,
+            use_lgbm=cfg.use_lgbm,
+            lgb_weight=cfg.lgb_weight,
+            dist_type="nbinom_het",
+        )
+    return NBAPropModels(config=cfg, minutes_head=min_head, stat_heads=heads, mode=mode)
+
+
+def _eval_prop_ou_metrics(
+    y: np.ndarray,
+    mu: np.ndarray,
+    sd_vec: np.ndarray,
+    *,
+    dist: str,
+    nb_r: float | None,
+) -> tuple[float, float, float]:
+    """Score O/U LogLoss, Brier, and 10-bin ECE across 3 realistic half-integer prop lines per player-game."""
+    base_line = np.maximum(0.5, np.floor(mu) + 0.5)
+    lines = np.concatenate([np.maximum(0.5, base_line - 1.0), base_line, base_line + 1.0])
+    ys = np.concatenate([y, y, y])
+    mus = np.concatenate([mu, mu, mu])
+    sds = np.concatenate([sd_vec, sd_vec, sd_vec])
+    over_y = (ys > lines).astype(np.float64)
+    p_over = predict_over_prob_vec(mus, sds, lines, dist=dist, nb_r=nb_r)
+
+    ll = -float(np.mean(over_y * np.log(p_over) + (1.0 - over_y) * np.log(1.0 - p_over)))
+    brier = float(np.mean((over_y - p_over) ** 2))
+    bins = np.linspace(0.0, 1.0, 11)
+    ece = 0.0
+    n_tot = len(p_over)
+    for i in range(10):
+        msk = (p_over >= bins[i]) & (p_over < bins[i + 1])
+        cnt = int(msk.sum())
+        if cnt >= 20:
+            ece += (cnt / n_tot) * abs(float(np.mean(over_y[msk])) - float(np.mean(p_over[msk])))
+    return ll, brier, ece
 
 
 def evaluate_nba_player_props_oos(
@@ -398,34 +1074,70 @@ def evaluate_nba_player_props_oos(
     feat_df: pd.DataFrame,
     *,
     test_min_season: int = 2026,
+    test_max_season: int | None = None,
+    min_rotation_cut: float = 14.0,
 ) -> pd.DataFrame:
-    """Evaluate Minutes + 5 NBA player props strictly out-of-sample on seasons >= test_min_season."""
-    te = feat_df[(feat_df["season"] >= test_min_season) & (feat_df["n_prev_games"] >= 5) & (feat_df["min_ewma_slow"] >= 14.0)].copy()
-    X_min = te[list(MIN_FEATS)].to_numpy(dtype=np.float64)
-    pred_min = np.clip(models.minutes_head.predict(X_min), 4.0, 44.0)
-    base_min = te["min_ewma_slow"].to_numpy(dtype=np.float64)
-    y_min = te["minutes"].to_numpy(dtype=np.float64)
+    """Evaluate Minutes + 5 NBA/WNBA player props strictly out-of-sample (MAE, RMSE, O/U LogLoss, Brier, ECE)."""
+    mask = (
+        (feat_df["season"] >= test_min_season)
+        & (feat_df["n_prev_games"] >= 5)
+        & (feat_df["min_ewma_slow"] >= min_rotation_cut)
+    )
+    if test_max_season is not None:
+        mask &= feat_df["season"] <= test_max_season
+    te = feat_df[mask].copy()
+    pf = models.predict_frame(te)
 
-    rows = [{
-        "prop": "minutes", "n": len(te),
-        "mae_model": round(float(np.mean(np.abs(y_min - pred_min))), 3),
-        "mae_base": round(float(np.mean(np.abs(y_min - base_min))), 3),
-        "delta_mae": round(float(np.mean(np.abs(y_min - pred_min)) - np.mean(np.abs(y_min - base_min))), 3),
-        "rmse_model": round(float(np.sqrt(np.mean((y_min - pred_min) ** 2))), 3),
+    rows: list[dict[str, Any]] = []
+    # Minutes row
+    y_min = te["minutes"].to_numpy(dtype=np.float64)
+    p_min = pf["pred_minutes"].to_numpy(dtype=np.float64)
+    b_min = te["min_ewma_slow"].to_numpy(dtype=np.float64)
+    sd_min = pf["pred_minutes_sd"].to_numpy(dtype=np.float64)
+    ll_m, br_m, ece_m = _eval_prop_ou_metrics(y_min, p_min, sd_min, dist="normal", nb_r=None)
+    ll_m_ho, _, _ = _eval_prop_ou_metrics(y_min, p_min, np.full_like(p_min, models.minutes_head.resid_sd), dist="normal", nb_r=None)
+    rows.append({
+        "prop": "minutes",
+        "n": len(te),
+        "mae_model": round(float(np.mean(np.abs(y_min - p_min))), 3),
+        "mae_base": round(float(np.mean(np.abs(y_min - b_min))), 3),
+        "delta_mae": round(float(np.mean(np.abs(y_min - p_min)) - np.mean(np.abs(y_min - b_min))), 3),
+        "rmse_model": round(float(np.sqrt(np.mean((y_min - p_min) ** 2))), 3),
         "resid_sd": round(models.minutes_head.resid_sd, 2),
-    }]
+        "dist": "het_norm",
+        "ou_ll": round(ll_m, 4),
+        "ou_ll_homo": round(ll_m_ho, 4),
+        "ou_brier": round(br_m, 4),
+        "ou_ece": round(ece_m, 4),
+    })
+
     for prop in NBA_PROPS:
-        X_st = _stat_matrix(te, prop, pred_min)
-        pred = models.stat_heads[prop].predict(X_st)
-        base = te[f"{prop}_raw_slow"].to_numpy(dtype=np.float64)
+        head = models.stat_heads[prop]
         y = te[prop].to_numpy(dtype=np.float64)
+        pred = pf[f"pred_{prop}"].to_numpy(dtype=np.float64)
+        base = te[f"{prop}_raw_slow"].to_numpy(dtype=np.float64)
+        sd_v = pf[f"pred_{prop}_sd"].to_numpy(dtype=np.float64)
         mae_m = float(np.mean(np.abs(y - pred)))
         mae_b = float(np.mean(np.abs(y - base)))
         rmse_m = float(np.sqrt(np.mean((y - pred) ** 2)))
+        ll_v2, br_v2, ece_v2 = _eval_prop_ou_metrics(y, pred, sd_v, dist=head.dist_type, nb_r=head.nb_r)
+        ll_ho, _, _ = _eval_prop_ou_metrics(y, pred, np.full_like(pred, head.resid_sd), dist="normal", nb_r=None)
         rows.append({
-            "prop": prop, "n": len(te),
-            "mae_model": round(mae_m, 3), "mae_base": round(mae_b, 3),
-            "delta_mae": round(mae_m - mae_b, 3), "rmse_model": round(rmse_m, 3),
-            "resid_sd": round(models.stat_heads[prop].resid_sd, 2),
+            "prop": prop,
+            "n": len(te),
+            "mae_model": round(mae_m, 3),
+            "mae_base": round(mae_b, 3),
+            "delta_mae": round(mae_m - mae_b, 3),
+            "rmse_model": round(rmse_m, 3),
+            "resid_sd": round(head.resid_sd, 2),
+            "dist": (
+                f"nbinom_het(r0={head.nb_r:.1f})"
+                if head.dist_type == "nbinom_het" and head.nb_r
+                else (f"nbinom(r={head.nb_r:.1f})" if head.dist_type == "nbinom" and head.nb_r else "het_norm")
+            ),
+            "ou_ll": round(ll_v2, 4),
+            "ou_ll_homo": round(ll_ho, 4),
+            "ou_brier": round(br_v2, 4),
+            "ou_ece": round(ece_v2, 4),
         })
     return pd.DataFrame(rows)

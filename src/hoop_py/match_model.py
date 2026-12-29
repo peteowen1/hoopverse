@@ -1,4 +1,18 @@
-"""Strictly causal NBA Team Pace, Net Rating, Rest/B2B, & Altitude Match Spread/Total Model."""
+"""Strictly causal NBA Match Model v2: Spread, Total, Moneyline & Heteroscedastic Uncertainty.
+
+Domain-physics architecture:
+  1. Two-horizon opponent-adjusted Team Ridge ratings (ORtg, DRtg, Net, Pace per 48 min,
+     Four Factors eFG%/TOV%/ORB%/FTr, 3P-luck reversion, and posterior epistemic SE).
+  2. Strictly causal Player Impact aggregation (active roster strength, missing star/rotation
+     impact, and lineup continuity from ``ratings.build_causal_player_impact_and_roster``).
+  3. Geographic schedule physics (Haversine travel distance from prior game venue, rest days,
+     back-to-back, 3-in-4, Denver/Utah altitude, neutral site, and playoff context).
+  4. Strict orientation symmetry: antisymmetric zero-intercept margin head (so neutral-site
+     equal teams predict exact 0.0 margin and 50.0% win prob) + symmetric total head.
+  5. Heteroscedastic margin variance head + calibrated Win/Spread/Total probabilities.
+
+100% market-free: zero bookmaker or Betfair prices enter features or training.
+"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -7,22 +21,79 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize_scalar
+from scipy.stats import norm
 
-HIGH_ALTITUDE_TEAMS: frozenset[str] = frozenset({"DEN", "UTA", "UTAH"})
+from .constants import (
+    HIGH_ALTITUDE_TEAMS,
+    arena_info,
+    clean_team_box,
+    get_league_config,
+    haversine_km,
+)
+from .ratings import (
+    TeamRatingConfig,
+    build_causal_player_impact_and_roster,
+    build_causal_team_ratings,
+)
 
-NBA_MATCH_FEATS: tuple[str, ...] = (
-    "h_ortg_ewma",
-    "a_ortg_ewma",
-    "h_drtg_ewma",
-    "a_drtg_ewma",
-    "h_pace_ewma",
-    "a_pace_ewma",
-    "h_is_b2b",
-    "a_is_b2b",
+NBA_MARGIN_FEATS: tuple[str, ...] = (
+    "hca_flag",
+    "hca_playoffs",
+    "phys_margin_slow",
+    "phys_margin_fast",
+    "efg_net_diff",
+    "tov_net_diff",
+    "orb_net_diff",
+    "ftr_net_diff",
+    "fg3_luck_off_diff",
+    "fg3_luck_def_diff",
+    "b2b_diff",
+    "g3in4_diff",
     "rest_diff",
+    "travel_log_diff",
     "away_at_altitude",
     "away_b2b_altitude",
+    "roster_imp_diff",
+    "miss_imp_diff",
+    "miss_star_diff",
+    "miss_min_diff",
+    "cont_diff",
+    "xrapm_net_diff",
+    "xrapm_off_diff",
+    "xrapm_def_diff",
+    "miss_xrapm_diff",
+    "miss_xrapm_star_diff",
 )
+
+NBA_TOTAL_FEATS: tuple[str, ...] = (
+    "phys_tot_fast_minus_slow",
+    "exp_pace_slow",
+    "exp_pace_fast",
+    "efg_sum",
+    "tov_sum",
+    "orb_sum",
+    "ftr_sum",
+    "fg3_luck_sum",
+    "b2b_sum",
+    "g3in4_sum",
+    "is_playoffs",
+    "is_play_in",
+    "venue_elev_km",
+    "roster_imp_sum",
+    "miss_imp_sum",
+    "xrapm_tot_net_sum",
+)
+
+NBA_MARGIN_SD_FEATS: tuple[str, ...] = (
+    "exp_pace_slow",
+    "rating_se_sum",
+    "miss_imp_sum",
+    "is_playoffs",
+)
+
+# Legacy alias retained for backward compatibility with callers inspecting feature lists
+NBA_MATCH_FEATS: tuple[str, ...] = NBA_MARGIN_FEATS
 
 
 @dataclass
@@ -33,123 +104,435 @@ class NBAMatchModel:
     tot_sd: np.ndarray
     tot_resid_sd: float
     mgn_coef: np.ndarray
-    mgn_int: float
-    mgn_mu: np.ndarray
     mgn_sd: np.ndarray
     mgn_resid_sd: float
+    mgn_sd_coef: np.ndarray
+    mgn_sd_mu: np.ndarray
+    mgn_sd_scale: np.ndarray
+    mgn_sd_norm: float
+    wp_cal_scale: float
+
+    def predict_margin_sd(self, df: pd.DataFrame) -> np.ndarray:
+        Xs = df[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
+        Xs_s = np.nan_to_num((Xs - self.mgn_sd_mu) / self.mgn_sd_scale, nan=0.0)
+        mult = np.exp(np.clip(Xs_s @ self.mgn_sd_coef, -0.45, 0.45)) / max(1e-6, self.mgn_sd_norm)
+        return np.clip(self.mgn_resid_sd * mult, 10.5, 18.5)
+
+    def predict_full(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Return DataFrame with pred_total, pred_total_sd, pred_margin, pred_margin_sd, p_home_win."""
+        Xt = df[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
+        Xt_s = np.nan_to_num((Xt - self.tot_mu) / self.tot_sd, nan=0.0)
+        pred_tot = df["phys_total_slow"].to_numpy(dtype=np.float64) + self.tot_int + Xt_s @ self.tot_coef
+
+        Xm = df[list(NBA_MARGIN_FEATS)].to_numpy(dtype=np.float64)
+        Xm_s = np.nan_to_num(Xm / self.mgn_sd, nan=0.0)
+        pred_mgn = Xm_s @ self.mgn_coef
+
+        mgn_sd = self.predict_margin_sd(df)
+        tot_sd = np.full(len(df), self.tot_resid_sd, dtype=np.float64)
+        p_home = np.clip(norm.cdf(pred_mgn / (self.wp_cal_scale * mgn_sd)), 0.01, 0.99)
+        return pd.DataFrame(
+            {
+                "pred_total": pred_tot,
+                "pred_total_sd": tot_sd,
+                "pred_margin": pred_mgn,
+                "pred_margin_sd": mgn_sd,
+                "p_home_win": p_home,
+            },
+            index=df.index,
+        )
 
     def predict(self, df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        X = df[list(NBA_MATCH_FEATS)].to_numpy(dtype=np.float64)
-        Xt = np.nan_to_num((X - self.tot_mu) / self.tot_sd, nan=0.0)
-        Xm = np.nan_to_num((X - self.mgn_mu) / self.mgn_sd, nan=0.0)
-        return self.tot_int + Xt @ self.tot_coef, self.mgn_int + Xm @ self.mgn_coef
+        """Return ``(pred_total, pred_margin)`` arrays (compatible with v1 API)."""
+        full = self.predict_full(df)
+        return full["pred_total"].to_numpy(), full["pred_margin"].to_numpy()
 
 
-def _ewma(vals: list[float], hl: float, prior: float, k: float) -> float:
-    if not vals:
-        return prior
-    arr = np.asarray(vals[-45:], dtype=np.float64)
-    w = np.power(0.5, np.arange(len(arr) - 1, -1, -1, dtype=np.float64) / hl)
-    return float((np.sum(w * arr) + k * prior) / (np.sum(w) + k))
+def predict_spread_prob(pred_margin: float, pred_margin_sd: float, home_handicap: float) -> float:
+    """Return P(home_margin + home_handicap > 0) (e.g. home_handicap = -4.5 -> P(margin > 4.5))."""
+    sd = max(6.0, float(pred_margin_sd))
+    return float(np.clip(norm.cdf((float(pred_margin) + float(home_handicap)) / sd), 0.01, 0.99))
 
 
-def build_nba_match_features(team_box: pd.DataFrame) -> pd.DataFrame:
-    """Construct strictly causal pre-game NBA match features from team boxscores."""
-    tb = team_box.copy()
-    tb["gdate"] = pd.to_datetime(tb["game_date"]).dt.normalize()
-    if "season_type" in tb.columns:
-        tb = tb[pd.to_numeric(tb["season_type"], errors="coerce").isin([2, 3])].copy()
-    tb["is_home"] = tb["team_home_away"].astype(str).str.lower() == "home"
-    home = tb[tb["is_home"]].copy()
-    home["h_team"] = home["team_abbreviation"].astype(str).str.upper()
-    home["a_team"] = home["opponent_team_abbreviation"].astype(str).str.upper()
-    home["h_pts"] = pd.to_numeric(home["team_score"], errors="coerce")
-    home["a_pts"] = pd.to_numeric(home["opponent_team_score"], errors="coerce")
-    home["poss"] = pd.to_numeric(home["sc_poss"], errors="coerce").fillna(99.0) if "sc_poss" in home.columns else 99.0
-    home = home.dropna(subset=["gdate", "h_pts", "a_pts"]).drop_duplicates("game_id")
-    home = home.sort_values(["gdate", "game_id"]).reset_index(drop=True)
-
-    ortg_h: dict[str, list[float]] = defaultdict(list)
-    drtg_h: dict[str, list[float]] = defaultdict(list)
-    pace_h: dict[str, list[float]] = defaultdict(list)
-    dates_h: dict[str, list[pd.Timestamp]] = defaultdict(list)
-
-    rows: list[dict[str, Any]] = []
-    for gdate, grp in home.groupby("gdate", sort=True):
-        for r in grp.itertuples(index=False):
-            ht, at = r.h_team, r.a_team
-            hr = int((gdate - dates_h[ht][-1]).days) if dates_h[ht] else 3
-            ar = int((gdate - dates_h[at][-1]).days) if dates_h[at] else 3
-            hb2b = 1.0 if hr == 1 else 0.0
-            ab2b = 1.0 if ar == 1 else 0.0
-            alt = 1.0 if ht in HIGH_ALTITUDE_TEAMS else 0.0
-            rows.append({
-                "game_id": str(r.game_id),
-                "season": int(r.season),
-                "gdate": gdate,
-                "home_team": ht,
-                "away_team": at,
-                "actual_total": float(r.h_pts + r.a_pts),
-                "actual_margin": float(r.h_pts - r.a_pts),
-                "h_ortg_ewma": _ewma(ortg_h[ht], 14.0, 114.0, 6.0),
-                "a_ortg_ewma": _ewma(ortg_h[at], 14.0, 114.0, 6.0),
-                "h_drtg_ewma": _ewma(drtg_h[ht], 14.0, 114.0, 6.0),
-                "a_drtg_ewma": _ewma(drtg_h[at], 14.0, 114.0, 6.0),
-                "h_pace_ewma": _ewma(pace_h[ht], 14.0, 99.0, 5.0),
-                "a_pace_ewma": _ewma(pace_h[at], 14.0, 99.0, 5.0),
-                "h_is_b2b": hb2b,
-                "a_is_b2b": ab2b,
-                "rest_diff": float(min(4, hr) - min(4, ar)),
-                "away_at_altitude": alt,
-                "away_b2b_altitude": ab2b * alt,
-            })
-        for r in grp.itertuples(index=False):
-            ht, at = r.h_team, r.a_team
-            p = max(75.0, float(r.poss))
-            ortg_h[ht].append(100.0 * float(r.h_pts) / p)
-            drtg_h[ht].append(100.0 * float(r.a_pts) / p)
-            ortg_h[at].append(100.0 * float(r.a_pts) / p)
-            drtg_h[at].append(100.0 * float(r.h_pts) / p)
-            pace_h[ht].append(p)
-            pace_h[at].append(p)
-            dates_h[ht].append(gdate)
-            dates_h[at].append(gdate)
-    return pd.DataFrame(rows)
+def predict_total_prob(pred_total: float, pred_total_sd: float, total_line: float) -> float:
+    """Return P(actual_total > total_line)."""
+    sd = max(8.0, float(pred_total_sd))
+    return float(np.clip(1.0 - norm.cdf((float(total_line) - float(pred_total)) / sd), 0.01, 0.99))
 
 
-def fit_nba_match_model(mdf: pd.DataFrame, *, train_max_season: int = 2025, alpha: float = 100.0) -> NBAMatchModel:
-    tr = mdf[mdf["season"] <= train_max_season].copy()
-    X = tr[list(NBA_MATCH_FEATS)].to_numpy(dtype=np.float64)
-    mu = np.nanmean(X, axis=0)
-    sd = np.maximum(1e-6, np.nanstd(X, axis=0))
-    Xs = np.nan_to_num((X - mu) / sd, nan=0.0)
-    A = Xs.T @ Xs + alpha * np.eye(Xs.shape[1])
+def build_nba_match_features(
+    team_box: pd.DataFrame,
+    player_box: pd.DataFrame | None = None,
+    schedule: pd.DataFrame | None = None,
+    *,
+    league: str = "nba",
+    team_ratings: pd.DataFrame | None = None,
+    team_roster: pd.DataFrame | None = None,
+    team_xrapm: pd.DataFrame | None = None,
+    rating_config: TeamRatingConfig | None = None,
+) -> pd.DataFrame:
+    """Construct strictly causal pre-game NBA or WNBA match features (< game_date)."""
+    lcfg = get_league_config(league)
+    alt_teams = lcfg["high_altitude_teams"]
+    tb_clean = clean_team_box(team_box, schedule=schedule, league=league)
+    tr = team_ratings if team_ratings is not None else build_causal_team_ratings(team_box, schedule=schedule, config=rating_config, league=league)
 
-    yt = tr["actual_total"].to_numpy(dtype=np.float64)
-    ym_t = float(np.mean(yt))
-    wt = np.linalg.solve(A, Xs.T @ (yt - ym_t))
-    tot_sd = float(np.std(yt - (ym_t + Xs @ wt)))
+    if team_roster is not None:
+        rost = team_roster
+    elif player_box is not None and not player_box.empty:
+        _, rost = build_causal_player_impact_and_roster(player_box, schedule=schedule, league=league)
+    else:
+        rost = None
 
-    ymg = tr["actual_margin"].to_numpy(dtype=np.float64)
-    ym_m = float(np.mean(ymg))
-    wm = np.linalg.solve(A, Xs.T @ (ymg - ym_m))
-    mgn_sd = float(np.std(ymg - (ym_m + Xs @ wm)))
+    home_tb = (
+        tb_clean[tb_clean["is_home"] > 0.5]
+        .drop_duplicates("game_id")
+        .sort_values(["gdate", "game_id"])
+        .reset_index(drop=True)
+    )
+
+    tr_h = tr.rename(columns={c: f"h_{c}" for c in tr.columns if c not in ("game_id", "team")})
+    tr_a = tr.rename(columns={c: f"a_{c}" for c in tr.columns if c not in ("game_id", "team")})
+
+    m = home_tb[
+        [
+            "game_id", "season", "gdate", "team", "opponent",
+            "team_score", "opponent_team_score",
+            "neutral_site", "venue_city", "is_playoffs", "is_play_in", "is_nba_cup", "game_minutes",
+        ]
+    ].copy()
+    m = m.rename(columns={"team": "home_team", "opponent": "away_team"})
+    m["actual_total"] = m["team_score"] + m["opponent_team_score"]
+    m["actual_margin"] = m["team_score"] - m["opponent_team_score"]
+    m["home_win"] = (m["actual_margin"] > 0.0).astype(float)
+
+    m = m.merge(tr_h, left_on=["game_id", "home_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+    m = m.merge(tr_a, left_on=["game_id", "away_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+
+    if rost is not None and not rost.empty:
+        rost_h = rost.rename(columns={c: f"h_{c}" for c in rost.columns if c not in ("game_id", "team")})
+        rost_a = rost.rename(columns={c: f"a_{c}" for c in rost.columns if c not in ("game_id", "team")})
+        m = m.merge(rost_h, left_on=["game_id", "home_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+        m = m.merge(rost_a, left_on=["game_id", "away_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+    else:
+        for side in ("h", "a"):
+            m[f"{side}_active_roster_impact"] = 0.0
+            m[f"{side}_missing_team_impact"] = 0.0
+            m[f"{side}_missing_star_impact"] = 0.0
+            m[f"{side}_missing_rotation_min"] = 0.0
+            m[f"{side}_roster_continuity"] = 0.85
+            m[f"{side}_active_roster_n_eff"] = 0.5
+
+    # Strictly causal rest, B2B, 3-in-4, travel distance & altitude (fast NumPy slice iteration)
+    tm_dates: dict[str, list[int]] = defaultdict(list)
+    tm_prev_venue: dict[str, tuple[float, float, float, float]] = {}
+
+    gdays = m["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+    hts = m["home_team"].to_numpy()
+    ats = m["away_team"].to_numpy()
+    neuts = m["neutral_site"].to_numpy(dtype=bool)
+    vcities = m["venue_city"].to_numpy()
+    nm = len(m)
+
+    s_h_rest = np.empty(nm); s_a_rest = np.empty(nm); s_rest_diff = np.empty(nm)
+    s_hb2b = np.empty(nm); s_ab2b = np.empty(nm); s_b2b_diff = np.empty(nm); s_b2b_sum = np.empty(nm)
+    s_g34_diff = np.empty(nm); s_g34_sum = np.empty(nm)
+    s_trv_diff = np.empty(nm); s_alt = np.empty(nm); s_ab2b_alt = np.empty(nm); s_velev = np.empty(nm)
+
+    change_idx = np.flatnonzero(np.concatenate(([True], gdays[1:] != gdays[:-1], [True])))
+
+    for b_i in range(len(change_idx) - 1):
+        lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
+        day_int = int(gdays[lo])
+        for idx in range(lo, hi):
+            ht = str(hts[idx]); at = str(ats[idx])
+            is_n = bool(neuts[idx])
+            v_city = str(vcities[idx]) if is_n else None
+            v_lat, v_lon, v_elev, _ = arena_info(ht, neutral_city=v_city, league=league)
+
+            # Home schedule
+            hds = tm_dates[ht]
+            if hds:
+                hr = day_int - hds[-1]
+                hb2b = 1.0 if hr == 1 else 0.0
+                h34 = 1.0 if sum(1 for d in hds[-5:] if 1 <= (day_int - d) <= 3) >= 2 else 0.0
+            else:
+                hr, hb2b, h34 = 4, 0.0, 0.0
+            hpv = arena_info(ht, league=league) if hr > 6 else tm_prev_venue.get(ht, arena_info(ht, league=league))
+            hdist = haversine_km(hpv[0], hpv[1], v_lat, v_lon)
+
+            # Away schedule
+            ads = tm_dates[at]
+            if ads:
+                ar = day_int - ads[-1]
+                ab2b = 1.0 if ar == 1 else 0.0
+                a34 = 1.0 if sum(1 for d in ads[-5:] if 1 <= (day_int - d) <= 3) >= 2 else 0.0
+            else:
+                ar, ab2b, a34 = 4, 0.0, 0.0
+            apv = arena_info(at, league=league) if ar > 6 else tm_prev_venue.get(at, arena_info(at, league=league))
+            adist = haversine_km(apv[0], apv[1], v_lat, v_lon)
+
+            hr_c = min(5, max(1, hr)); ar_c = min(5, max(1, ar))
+            alt_flag = 1.0 if ((not is_n) and ht in alt_teams) else 0.0
+            s_h_rest[idx] = float(hr_c); s_a_rest[idx] = float(ar_c)
+            s_rest_diff[idx] = float(min(4, hr_c) - min(4, ar_c))
+            s_hb2b[idx] = hb2b; s_ab2b[idx] = ab2b
+            s_b2b_diff[idx] = ab2b - hb2b; s_b2b_sum[idx] = ab2b + hb2b
+            s_g34_diff[idx] = a34 - h34; s_g34_sum[idx] = a34 + h34
+            s_trv_diff[idx] = float(np.log1p(adist) - np.log1p(hdist))
+            s_alt[idx] = alt_flag; s_ab2b_alt[idx] = ab2b * alt_flag
+            s_velev[idx] = v_elev / 1000.0
+
+        for idx in range(lo, hi):
+            ht = str(hts[idx]); at = str(ats[idx])
+            v_info = arena_info(ht, neutral_city=(str(vcities[idx]) if bool(neuts[idx]) else None), league=league)
+            tm_dates[ht].append(day_int)
+            tm_dates[at].append(day_int)
+            tm_prev_venue[ht] = v_info
+            tm_prev_venue[at] = v_info
+
+    m["h_rest"] = s_h_rest; m["a_rest"] = s_a_rest; m["rest_diff"] = s_rest_diff
+    m["h_is_b2b"] = s_hb2b; m["a_is_b2b"] = s_ab2b
+    m["b2b_diff"] = s_b2b_diff; m["b2b_sum"] = s_b2b_sum
+    m["g3in4_diff"] = s_g34_diff; m["g3in4_sum"] = s_g34_sum
+    m["travel_log_diff"] = s_trv_diff; m["away_at_altitude"] = s_alt
+    m["away_b2b_altitude"] = s_ab2b_alt; m["venue_elev_km"] = s_velev
+
+    # Physics anchors & strictly antisymmetric/symmetric feature columns
+    m["hca_flag"] = (~m["neutral_site"].astype(bool)).astype(float)
+    m["hca_playoffs"] = m["hca_flag"] * m["is_playoffs"]
+    m["exp_pace_slow"] = 0.5 * (m["h_pace_slow"] + m["a_pace_slow"])
+    m["exp_pace_fast"] = 0.5 * (m["h_pace_fast"] + m["a_pace_fast"])
+    m["phys_margin_slow"] = m["exp_pace_slow"] * (m["h_net_slow"] - m["a_net_slow"]) / 100.0
+    m["phys_margin_fast"] = m["exp_pace_fast"] * (m["h_net_fast"] - m["a_net_fast"]) / 100.0
+    mu_s = m["h_ortg_slow"] - m["h_off_delta_slow"]
+    mu_f = m["h_ortg_fast"] - m["h_off_delta_fast"]
+    m["phys_total_slow"] = (
+        m["exp_pace_slow"]
+        * (2.0 * mu_s + m["h_off_delta_slow"] + m["a_def_delta_slow"] + m["a_off_delta_slow"] + m["h_def_delta_slow"])
+        / 100.0
+    )
+    m["phys_total_fast"] = (
+        m["exp_pace_fast"]
+        * (2.0 * mu_f + m["h_off_delta_fast"] + m["a_def_delta_fast"] + m["a_off_delta_fast"] + m["h_def_delta_fast"])
+        / 100.0
+    )
+    m["phys_tot_fast_minus_slow"] = m["phys_total_fast"] - m["phys_total_slow"]
+
+    m["efg_net_diff"] = (m["h_efg_off"] - m["h_efg_def"]) - (m["a_efg_off"] - m["a_efg_def"])
+    m["tov_net_diff"] = (m["h_tov_def"] - m["h_tov_off"]) - (m["a_tov_def"] - m["a_tov_off"])
+    m["orb_net_diff"] = (m["h_orb_off"] - m["h_orb_def"]) - (m["a_orb_off"] - m["a_orb_def"])
+    m["ftr_net_diff"] = (m["h_ftr_off"] - m["h_ftr_def"]) - (m["a_ftr_off"] - m["a_ftr_def"])
+    m["fg3_luck_off_diff"] = m["h_fg3_luck_off"] - m["a_fg3_luck_off"]
+    m["fg3_luck_def_diff"] = m["h_fg3_luck_def"] - m["a_fg3_luck_def"]
+
+    m["efg_sum"] = m["h_efg_off"] + m["h_efg_def"] + m["a_efg_off"] + m["a_efg_def"]
+    m["tov_sum"] = m["h_tov_off"] + m["h_tov_def"] + m["a_tov_off"] + m["a_tov_def"]
+    m["orb_sum"] = m["h_orb_off"] + m["h_orb_def"] + m["a_orb_off"] + m["a_orb_def"]
+    m["ftr_sum"] = m["h_ftr_off"] + m["h_ftr_def"] + m["a_ftr_off"] + m["a_ftr_def"]
+    m["fg3_luck_sum"] = m["h_fg3_luck_off"] + m["a_fg3_luck_off"] + m["h_fg3_luck_def"] + m["a_fg3_luck_def"]
+
+    for col, default in (
+        ("active_roster_impact", 0.0),
+        ("missing_team_impact", 0.0),
+        ("missing_star_impact", 0.0),
+        ("missing_rotation_min", 0.0),
+        ("roster_continuity", 0.85),
+    ):
+        m[f"h_{col}"] = m[f"h_{col}"].fillna(default)
+        m[f"a_{col}"] = m[f"a_{col}"].fillna(default)
+
+    m["roster_imp_diff"] = m["h_active_roster_impact"] - m["a_active_roster_impact"]
+    m["miss_imp_diff"] = m["a_missing_team_impact"] - m["h_missing_team_impact"]
+    m["miss_star_diff"] = m["a_missing_star_impact"] - m["h_missing_star_impact"]
+    m["miss_min_diff"] = m["a_missing_rotation_min"] - m["h_missing_rotation_min"]
+    m["cont_diff"] = m["h_roster_continuity"] - m["a_roster_continuity"]
+
+    m["roster_imp_sum"] = m["h_active_roster_impact"] + m["a_active_roster_impact"]
+    m["miss_imp_sum"] = m["h_missing_team_impact"] + m["a_missing_team_impact"]
+    m["rating_se_sum"] = m["h_rating_se_slow"] + m["a_rating_se_slow"]
+
+    # Optional strictly causal stint-level Bayesian xRAPM team roster differentials
+    xr_cols = (
+        "active_xrapm_off", "active_xrapm_def", "active_xrapm_net",
+        "missing_xrapm_net", "missing_xrapm_star",
+    )
+    if team_xrapm is not None and not team_xrapm.empty:
+        keep = ["game_id", "team"] + [c for c in xr_cols if c in team_xrapm.columns]
+        xr_h = team_xrapm[keep].rename(columns={c: f"h_{c}" for c in keep if c not in ("game_id", "team")})
+        xr_a = team_xrapm[keep].rename(columns={c: f"a_{c}" for c in keep if c not in ("game_id", "team")})
+        m = m.merge(xr_h, left_on=["game_id", "home_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+        m = m.merge(xr_a, left_on=["game_id", "away_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+    for c in xr_cols:
+        m[f"h_{c}"] = m[f"h_{c}"].fillna(0.0) if f"h_{c}" in m.columns else 0.0
+        m[f"a_{c}"] = m[f"a_{c}"].fillna(0.0) if f"a_{c}" in m.columns else 0.0
+
+    m["xrapm_net_diff"] = m["h_active_xrapm_net"] - m["a_active_xrapm_net"]
+    m["xrapm_off_diff"] = m["h_active_xrapm_off"] - m["a_active_xrapm_off"]
+    m["xrapm_def_diff"] = m["h_active_xrapm_def"] - m["a_active_xrapm_def"]
+    m["miss_xrapm_diff"] = m["a_missing_xrapm_net"] - m["h_missing_xrapm_net"]
+    m["miss_xrapm_star_diff"] = m["a_missing_xrapm_star"] - m["h_missing_xrapm_star"]
+    m["xrapm_tot_net_sum"] = (
+        (m["h_active_xrapm_off"] - m["a_active_xrapm_def"])
+        + (m["a_active_xrapm_off"] - m["h_active_xrapm_def"])
+    )
+    return m
+
+
+def fit_nba_match_model(
+    mdf: pd.DataFrame,
+    *,
+    train_max_season: int = 2025,
+    train_min_season: int | None = None,
+    alpha_margin: float = 60.0,
+    alpha_total: float = 200.0,
+    tot_season_hl: float | None = 2.0,
+) -> NBAMatchModel:
+    """Fit antisymmetric NBA Margin + symmetric Total + Heteroscedastic SD models <= train_max_season."""
+    mask = mdf["season"] <= train_max_season
+    if train_min_season is not None:
+        mask &= mdf["season"] >= train_min_season
+    tr = mdf[mask].copy()
+
+    # Antisymmetric Margin head (zero intercept -> neutral equal teams predict exact 0.0 margin)
+    Xm = tr[list(NBA_MARGIN_FEATS)].to_numpy(dtype=np.float64)
+    sd_m = np.maximum(1e-6, np.nanstd(Xm, axis=0))
+    Xm_s = np.nan_to_num(Xm / sd_m, nan=0.0)
+    ym = tr["actual_margin"].to_numpy(dtype=np.float64)
+    reg_m = np.full(len(NBA_MARGIN_FEATS), alpha_margin, dtype=np.float64)
+    reg_m[NBA_MARGIN_FEATS.index("hca_flag")] = 5.0
+    wm = np.linalg.solve(Xm_s.T @ Xm_s + np.diag(reg_m), Xm_s.T @ ym)
+    pm_tr = Xm_s @ wm
+    mgn_resid_sd = max(8.0, float(np.std(ym - pm_tr)))
+
+    # Symmetric Total residual head anchored on exact causal physics expected total
+    # Applies smooth season recency weighting (tot_season_hl) so multi-decade archives track modern scoring levels!
+    Xt = tr[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
+    mu_t = np.nanmean(Xt, axis=0)
+    sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
+    Xt_s = np.nan_to_num((Xt - mu_t) / sd_t, nan=0.0)
+    yt_resid = (tr["actual_total"] - tr["phys_total_slow"]).to_numpy(dtype=np.float64)
+    if tot_season_hl is not None and tot_season_hl > 0.0 and len(tr) > 0:
+        max_s = float(tr["season"].max())
+        wt_obs = 0.5 ** (np.maximum(0.0, max_s - tr["season"].to_numpy(dtype=np.float64)) / float(tot_season_hl))
+    else:
+        wt_obs = np.ones(len(tr), dtype=np.float64)
+    ym_t = float(np.average(yt_resid, weights=wt_obs))
+    sw_t = np.sqrt(wt_obs)
+    Xtw = Xt_s * sw_t[:, None]
+    wt = np.linalg.solve(Xtw.T @ Xtw + alpha_total * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
+    tot_resid_sd = max(10.0, float(np.sqrt(np.average((yt_resid - (ym_t + Xt_s @ wt)) ** 2, weights=wt_obs))))
+
+    # Heteroscedastic Margin SD head (pace + epistemic rating SE + missing impact + playoffs)
+    Xs = tr[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
+    mu_s = np.nanmean(Xs, axis=0)
+    sd_s = np.maximum(1e-6, np.nanstd(Xs, axis=0))
+    Xs_s = np.nan_to_num((Xs - mu_s) / sd_s, nan=0.0)
+    y_log_abs = np.log(np.abs(ym - pm_tr) + 1.5)
+    w_sd = np.linalg.solve(
+        Xs_s.T @ Xs_s + 200.0 * np.eye(len(NBA_MARGIN_SD_FEATS)),
+        Xs_s.T @ (y_log_abs - float(np.mean(y_log_abs))),
+    )
+    sd_norm = float(np.mean(np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45))))
+
+    # Calibrate Win-Probability temperature strictly on training residuals
+    yw = tr["home_win"].to_numpy(dtype=np.float64)
+    sd_tr_vec = np.clip(mgn_resid_sd * np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45)) / max(1e-6, sd_norm), 10.5, 18.5)
+
+    def _wp_nll(scale: float) -> float:
+        p = np.clip(norm.cdf(pm_tr / (scale * sd_tr_vec)), 1e-4, 1.0 - 1e-4)
+        return -float(np.mean(yw * np.log(p) + (1.0 - yw) * np.log(1.0 - p)))
+
+    wp_cal = float(minimize_scalar(_wp_nll, bounds=(0.82, 1.25), method="bounded").x)
 
     return NBAMatchModel(
-        tot_coef=wt, tot_int=ym_t, tot_mu=mu, tot_sd=sd, tot_resid_sd=max(8.0, tot_sd),
-        mgn_coef=wm, mgn_int=ym_m, mgn_mu=mu, mgn_sd=sd, mgn_resid_sd=max(8.0, mgn_sd),
+        tot_coef=wt,
+        tot_int=ym_t,
+        tot_mu=mu_t,
+        tot_sd=sd_t,
+        tot_resid_sd=tot_resid_sd,
+        mgn_coef=wm,
+        mgn_sd=sd_m,
+        mgn_resid_sd=mgn_resid_sd,
+        mgn_sd_coef=w_sd,
+        mgn_sd_mu=mu_s,
+        mgn_sd_scale=sd_s,
+        mgn_sd_norm=sd_norm,
+        wp_cal_scale=wp_cal,
     )
 
 
-def evaluate_nba_match_oos(model: NBAMatchModel, mdf: pd.DataFrame, *, test_min_season: int = 2026) -> dict[str, Any]:
-    te = mdf[mdf["season"] >= test_min_season].copy()
-    ptot, pmgn = model.predict(te)
+def generate_oof_match_predictions(
+    mdf: pd.DataFrame,
+    *,
+    alpha_margin: float = 60.0,
+    alpha_total: float = 200.0,
+) -> pd.DataFrame:
+    """Produce strictly causal expanding-window out-of-sample match predictions per season.
+
+    Used to supply market-free expected game script (``pred_total``, ``pred_margin``) into
+    the player-prop engine with zero lookahead leakage.
+    """
+    seasons = sorted(int(s) for s in mdf["season"].dropna().unique())
+    parts: list[pd.DataFrame] = []
+    for i, szn in enumerate(seasons):
+        sub = mdf[mdf["season"] == szn].copy()
+        if i == 0:
+            # First season in archive: pure causal physics anchor (zero future model fit)
+            sub["pred_total"] = sub["phys_total_slow"].to_numpy(dtype=np.float64)
+            sub["pred_margin"] = sub["phys_margin_slow"].to_numpy(dtype=np.float64) + 2.4 * sub["hca_flag"].to_numpy(dtype=np.float64)
+            sub["pred_margin_sd"] = 14.0
+            sub["pred_total_sd"] = 18.5
+            sub["p_home_win"] = np.clip(norm.cdf(sub["pred_margin"] / 14.0), 0.01, 0.99)
+        else:
+            mdl = fit_nba_match_model(mdf, train_max_season=szn - 1, alpha_margin=alpha_margin, alpha_total=alpha_total)
+            pf = mdl.predict_full(sub)
+            for c in pf.columns:
+                sub[c] = pf[c].to_numpy()
+        parts.append(sub[["game_id", "season", "gdate", "home_team", "away_team", "pred_total", "pred_total_sd", "pred_margin", "pred_margin_sd", "p_home_win"]])
+    return pd.concat(parts, ignore_index=True)
+
+
+def evaluate_nba_match_oos(
+    model: NBAMatchModel,
+    mdf: pd.DataFrame,
+    *,
+    test_min_season: int = 2026,
+    test_max_season: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate NBA Match Model strictly out-of-sample on point and probabilistic metrics."""
+    mask = mdf["season"] >= test_min_season
+    if test_max_season is not None:
+        mask &= mdf["season"] <= test_max_season
+    te = mdf[mask].copy()
+    pf = model.predict_full(te)
+    ptot = pf["pred_total"].to_numpy()
+    pmgn = pf["pred_margin"].to_numpy()
+    msd = pf["pred_margin_sd"].to_numpy()
+    pw = pf["p_home_win"].to_numpy()
+
+    yt = te["actual_total"].to_numpy(dtype=np.float64)
+    ym = te["actual_margin"].to_numpy(dtype=np.float64)
+    yw = te["home_win"].to_numpy(dtype=np.float64)
+
+    win_ll = -float(np.mean(yw * np.log(pw) + (1.0 - yw) * np.log(1.0 - pw)))
+    win_brier = float(np.mean((yw - pw) ** 2))
+    win_acc = float(np.mean((pw >= 0.5) == (yw > 0.5)))
+    mgn_gnll = float(np.mean(0.5 * np.log(2.0 * np.pi * msd ** 2) + 0.5 * ((ym - pmgn) / msd) ** 2))
+
+    # Coefficient sign checks in standardized units
+    b2b_idx = NBA_MARGIN_FEATS.index("b2b_diff")
+    alt_idx = NBA_MARGIN_FEATS.index("away_at_altitude")
     return {
         "n_games": int(len(te)),
-        "total_mae": round(float(np.mean(np.abs(te["actual_total"] - ptot))), 3),
-        "total_rmse": round(float(np.sqrt(np.mean((te["actual_total"] - ptot) ** 2))), 3),
-        "margin_mae": round(float(np.mean(np.abs(te["actual_margin"] - pmgn))), 3),
-        "margin_rmse": round(float(np.sqrt(np.mean((te["actual_margin"] - pmgn) ** 2))), 3),
-        "away_b2b_margin_boost": round(float(model.mgn_coef[NBA_MATCH_FEATS.index("a_is_b2b")]), 3),
-        "altitude_margin_boost": round(float(model.mgn_coef[NBA_MATCH_FEATS.index("away_at_altitude")]), 3),
+        "total_mae": round(float(np.mean(np.abs(yt - ptot))), 3),
+        "total_rmse": round(float(np.sqrt(np.mean((yt - ptot) ** 2))), 3),
+        "margin_mae": round(float(np.mean(np.abs(ym - pmgn))), 3),
+        "margin_rmse": round(float(np.sqrt(np.mean((ym - pmgn) ** 2))), 3),
+        "margin_gnll": round(mgn_gnll, 4),
+        "win_logloss": round(win_ll, 4),
+        "win_brier": round(win_brier, 4),
+        "win_accuracy": round(win_acc, 4),
+        "away_b2b_margin_boost": round(float(model.mgn_coef[b2b_idx]), 3),
+        "altitude_margin_boost": round(float(model.mgn_coef[alt_idx]), 3),
     }

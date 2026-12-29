@@ -1,15 +1,24 @@
-# CLAUDE.md — `hoopverse` (NBA Player-Level & Injury Redistribution Modeling)
+# CLAUDE.md — `hoopverse` (Men's NBA & Women's WNBA Ratings, EPV, WPA, Match & Player Props)
 
-`hoopverse` is Pete's strictly causal NBA player-level and match-level modeling repository built on free NBA player/team boxscore, schedule, rest/back-to-back, arena altitude, and official injury report data.
+`hoopverse` is Pete's strictly causal, 100% market-free basketball modeling repository supporting **both Men's NBA (`2002–2027`, 48 min) and Women's WNBA (`2002–2026`, 40 min)** on free `sportsdataverse-data` (`hoopR` + `wehoop`) boxscores, schedules, play-by-play, 30+19 historical/active arena registries, and live ESPN injury reports.
 
 ## Core Rules
 - **Branch discipline:** Always commit on `dev` — never commit directly to `main`; merge via PR (never `--delete-branch`).
-- **Data stays out of git:** All downloaded parquets live under `C:\dev\local_odds_cache\nba\` (gitignored; never commit `.parquet`, `.pkl`, or model caches).
-- **Zero leakage:** Every player minutes/usage/per-minute-rate, teammate-absence redistribution, team pace/ORtg/DRtg, rest/B2B, and altitude feature MUST be computed strictly from games with `game_date < as_of_date`.
-- **Honest OOS benchmarking:** Fit hyperparameters strictly on pre-holdout seasons (`<= 2024–25`), evaluate strictly out-of-sample on locked `2025–26` / `2026–27` seasons for Player Props (Points, Rebounds, Assists, 3PM, PRA at 0% Sportsbet / AU bookie pricing) and Team Totals / Spreads (at real 6% Betfair AU commission once Basketball Betfair Historic is added).
+- **Data stays out of git:** All downloaded parquets and exported JSON slates live under `C:\dev\local_odds_cache\{nba,wnba}\` (gitignored; never commit `.parquet`, `.pkl`, or model caches).
+- **Zero leakage & market-free:** Every team rating, player impact, player-prop feature, causal shooter skill, and OOF match-strength feed MUST use strictly `game_date < as_of_date`, with zero market prices as inputs. ESPN `home_team_spread` in PBP is used **strictly offline** for closing-market benchmarking only.
+- **Pre-event PBP & Dual-Track convention (Playbook §11):** Derive pre-event scoreboard strictly via within-game `shift(1)` (never raw post-event `home_score`/`away_score`). Keep `is_assisted`, `is_blocked`, and `is_and_one` strictly out of `xpts_geo`. Use `epv_geo` as the sole canonical EPV rating ledger and `wp_neutral` for fair clutch WPA attribution.
+- **Train/serve parity:** Match model uses zero post-hoc starter flags; Player Props explicitly separate `mode="confirmed"` (T-30m) and `mode="pre_lineup"` (T-24h).
 
 ## Package Layout
-- `src/hoop_py/ingest.py` — Free NBA player boxscore, team boxscore, and schedule downloader (`C:\dev\local_odds_cache\nba\`).
-- `src/hoop_py/player_props.py` — Strictly causal NBA player projection engine (Minutes × Per-Minute Rate for Points, Rebounds, Assists, 3PM, PRA) with teammate-out usage/minutes redistribution, pace, opponent positional defense, rest/back-to-back fatigue, and Denver/Utah altitude.
-- `src/hoop_py/match_model.py` — Strictly causal player-aggregated NBA Spread & Total Points model.
-- `tests/` — Fast offline pytest suite (`PYTHONPATH=src python -m pytest -q`).
+- `src/hoop_py/constants.py` — `NBA_30` (48m) & `WNBA_TEAMS` (40m) registries, arena geo/elevation/tz tables, Dean Oliver possessions, OT-normalized pace & minutes.
+- `src/hoop_py/ingest.py` — Atomic `sportsdataverse-data` downloader & schema-safe loader for NBA and WNBA boxscores, schedules, and PBP.
+- `src/hoop_py/ratings.py` — Multi-RHS Cholesky two-horizon (`28d`/`150d`) opponent-adjusted Team Ridge + causal Bayesian Player Impact (`hoop_impact`) & roster aggregator.
+- `src/hoop_py/rapm.py` — 5-on-5 PBP stint reconstruction (`r = 0.999` vs boxscore minutes), causal per-game PBP EPV ratings, bi-weekly warm-started sparse-CG Bayesian Offensive/Defensive xRAPM (`xrapm_off`, `xrapm_def`, `xrapm_net`), and pre-tipoff team xRAPM roster aggregator.
+- `src/hoop_py/match_model.py` — Antisymmetric Margin Ridge (wired with causal team xRAPM) + recency-weighted physics-offset Total Ridge + heteroscedastic margin SD + calibrated Moneyline/Spread/Total probabilities.
+- `src/hoop_py/player_props.py` — Vectorized two-stage `Minutes × Rate` with Hierarchical EB shrinkage (`fast -> slow -> career -> prior`), Shot-Volume/Efficiency physics, PBP EPV + xRAPM + opponent xRAPM defense, position-aware injury redistribution, Hybrid Ridge/`0.50x` LGBM, and player-specific heteroscedastic Negative Binomial (`nbinom_het`) / `HetNorm` heads.
+- `src/hoop_py/pbp.py` — Pre-event PBP parser, possession remaining-points target, spatial shot geometry, and offline closing-spread loader.
+- `src/hoop_py/epv.py` — Dual-Track Shot Expected Points (`xpts_geo` + `xpts_full`), canonical `epv_geo`, and 5-pillar Player EPV Credit Ledger.
+- `src/hoop_py/wpa.py` — Dual-Track Structural Win Probability (`wp_neutral` + `wp_full` with `0.5 * EPV` alternating-possession physics, exact mirror symmetry & monotonicity) and Fair Clutch WPA Ledger.
+- `src/hoop_py/live.py` & `scripts/export_upcoming_nba.py` — Live ESPN injury fetcher and upcoming slate exporter (`upcoming_nba_slate.json`).
+- `scripts/benchmark_oos.py`, `scripts/benchmark_pbp_epv_wpa.py` & `scripts/benchmark_v4_full.py` — Full multi-cut OOS benchmarks across NBA & WNBA.
+- `tests/` — Pytest suite (`PYTHONPATH=src python -m pytest -v`).

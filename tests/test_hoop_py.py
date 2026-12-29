@@ -1,4 +1,15 @@
-"""Unit tests for hoop_py (strict causality, teammate-out redistribution, B2B/altitude physics, E2E)."""
+"""Comprehensive unit & E2E tests for hoop_py v2.
+
+Covers:
+  - Strict zero-leakage causality (< game_date)
+  - All-Star/non-NBA-30 filtering & Dean Oliver 48-min OT-normalized possessions
+  - Position-aware injury redistribution & healthy coach's-decision DNP filtering
+  - Match model strict orientation symmetry (neutral equal teams -> exact 0.0 / 0.50)
+  - Dual-track lineup parity (T-24h pre_lineup completely invariant to post-hoc starter flag)
+  - Normal & Negative Binomial probability monotonicity + spread/total helpers
+  - Live upcoming slate scorer with injury override injection
+  - Real NBA 2026-2027 locked OOS gate (point + probabilistic + match metrics)
+"""
 from __future__ import annotations
 
 import numpy as np
@@ -7,13 +18,22 @@ import pytest
 
 from hoop_py import (
     NBA_CACHE_DIR,
+    NBAPropConfig,
     build_causal_nba_player_features,
+    build_causal_player_impact_and_roster,
+    build_causal_team_ratings,
     build_nba_match_features,
+    clean_team_box,
     evaluate_nba_match_oos,
     evaluate_nba_player_props_oos,
     fit_nba_match_model,
     fit_nba_player_prop_models,
+    generate_oof_match_predictions,
+    load_nba_cache,
     predict_over_prob,
+    predict_spread_prob,
+    predict_total_prob,
+    score_upcoming_nba_slate,
 )
 
 
@@ -22,24 +42,64 @@ def _synthetic_nba() -> pd.DataFrame:
     dates = ["2025-01-01", "2025-01-03", "2025-01-05", "2025-01-06"]
     for i, gd in enumerate(dates, 1):
         gid = f"G{i}"
-        # Star sits out on Game 4 (did_not_play=True) -> Guard2 must see missing_team_min & missing_team_usg > 0!
+        # Star Guard sits out injured on Game 4 -> Guard2 sees same-pos missing, Center1 sees other-pos missing!
         rows.append({
             "game_id": gid, "season": 2025, "season_type": 2, "game_date": gd,
-            "athlete_id": "STAR1", "athlete_display_name": "Star One",
+            "athlete_id": "STAR_G", "athlete_display_name": "Star Guard",
+            "athlete_position_abbreviation": "PG",
             "team_abbreviation": "BOS", "opponent_team_abbreviation": "DEN", "home_away": "away",
-            "starter": True, "did_not_play": (i == 4), "minutes": 0.0 if i == 4 else 36.0,
+            "starter": True, "did_not_play": (i == 4), "reason": "LEFT ANKLE SPRAIN" if i == 4 else "",
+            "minutes": 0.0 if i == 4 else 36.0,
             "points": 0.0 if i == 4 else 28.0, "rebounds": 0.0 if i == 4 else 7.0,
-            "assists": 0.0 if i == 4 else 6.0, "three_point_field_goals_made": 0.0 if i == 4 else 3.0,
-            "field_goals_attempted": 0.0 if i == 4 else 20.0, "free_throws_attempted": 0.0 if i == 4 else 6.0,
-            "turnovers": 0.0 if i == 4 else 3.0,
+            "offensive_rebounds": 0.0 if i == 4 else 1.0, "defensive_rebounds": 0.0 if i == 4 else 6.0,
+            "assists": 0.0 if i == 4 else 6.0, "steals": 0.0 if i == 4 else 1.0, "blocks": 0.0,
+            "three_point_field_goals_made": 0.0 if i == 4 else 3.0,
+            "three_point_field_goals_attempted": 0.0 if i == 4 else 8.0,
+            "field_goals_made": 0.0 if i == 4 else 10.0,
+            "field_goals_attempted": 0.0 if i == 4 else 20.0,
+            "free_throws_made": 0.0 if i == 4 else 5.0,
+            "free_throws_attempted": 0.0 if i == 4 else 6.0,
+            "turnovers": 0.0 if i == 4 else 3.0, "fouls": 2.0, "plus_minus": 8.0,
         })
         rows.append({
             "game_id": gid, "season": 2025, "season_type": 2, "game_date": gd,
             "athlete_id": "G2", "athlete_display_name": "Guard Two",
+            "athlete_position_abbreviation": "SG",
             "team_abbreviation": "BOS", "opponent_team_abbreviation": "DEN", "home_away": "away",
-            "starter": True, "did_not_play": False, "minutes": 32.0,
-            "points": 18.0, "rebounds": 4.0, "assists": 5.0, "three_point_field_goals_made": 2.0,
-            "field_goals_attempted": 14.0, "free_throws_attempted": 3.0, "turnovers": 2.0,
+            "starter": True, "did_not_play": False, "reason": "", "minutes": 32.0,
+            "points": 18.0, "rebounds": 4.0, "offensive_rebounds": 1.0, "defensive_rebounds": 3.0,
+            "assists": 5.0, "steals": 1.0, "blocks": 0.0,
+            "three_point_field_goals_made": 2.0, "three_point_field_goals_attempted": 6.0,
+            "field_goals_made": 7.0, "field_goals_attempted": 14.0,
+            "free_throws_made": 2.0, "free_throws_attempted": 3.0,
+            "turnovers": 2.0, "fouls": 2.0, "plus_minus": 5.0,
+        })
+        rows.append({
+            "game_id": gid, "season": 2025, "season_type": 2, "game_date": gd,
+            "athlete_id": "C1", "athlete_display_name": "Center One",
+            "athlete_position_abbreviation": "C",
+            "team_abbreviation": "BOS", "opponent_team_abbreviation": "DEN", "home_away": "away",
+            "starter": True, "did_not_play": False, "reason": "", "minutes": 30.0,
+            "points": 14.0, "rebounds": 11.0, "offensive_rebounds": 3.0, "defensive_rebounds": 8.0,
+            "assists": 2.0, "steals": 0.0, "blocks": 2.0,
+            "three_point_field_goals_made": 0.0, "three_point_field_goals_attempted": 1.0,
+            "field_goals_made": 6.0, "field_goals_attempted": 10.0,
+            "free_throws_made": 2.0, "free_throws_attempted": 3.0,
+            "turnovers": 1.0, "fouls": 3.0, "plus_minus": 4.0,
+        })
+        # Deep bench player with COACH'S DECISION DNP on every game -> must NOT inflate missing minutes!
+        rows.append({
+            "game_id": gid, "season": 2025, "season_type": 2, "game_date": gd,
+            "athlete_id": "BENCH_CD", "athlete_display_name": "Coach DNP Bench",
+            "athlete_position_abbreviation": "SG",
+            "team_abbreviation": "BOS", "opponent_team_abbreviation": "DEN", "home_away": "away",
+            "starter": False, "did_not_play": True, "reason": "COACH'S DECISION", "minutes": 0.0,
+            "points": 0.0, "rebounds": 0.0, "offensive_rebounds": 0.0, "defensive_rebounds": 0.0,
+            "assists": 0.0, "steals": 0.0, "blocks": 0.0,
+            "three_point_field_goals_made": 0.0, "three_point_field_goals_attempted": 0.0,
+            "field_goals_made": 0.0, "field_goals_attempted": 0.0,
+            "free_throws_made": 0.0, "free_throws_attempted": 0.0,
+            "turnovers": 0.0, "fouls": 0.0, "plus_minus": 0.0,
         })
     return pd.DataFrame(rows)
 
@@ -49,39 +109,149 @@ def test_strict_causality_teammate_out_and_b2b_altitude() -> None:
     f1 = build_causal_nba_player_features(pb)
     pb_mut = pb.copy()
     pb_mut.loc[pb_mut["game_id"] == "G4", "points"] = 99.0
+    pb_mut.loc[pb_mut["game_id"] == "G4", "rebounds"] = 30.0
     f2 = build_causal_nba_player_features(pb_mut)
 
-    g4_1 = f1[(f1["game_id"] == "G4") & (f1["athlete_id"] == "G2")].iloc[0]
-    g4_2 = f2[(f2["game_id"] == "G4") & (f2["athlete_id"] == "G2")].iloc[0]
-    assert g4_1["points_rate_fast"] == g4_2["points_rate_fast"]
-    # Game 4 is Jan 6 after Jan 5 -> B2B at Denver altitude + STAR1 out!
-    assert g4_1["is_b2b"] == 1.0
-    assert g4_1["away_at_altitude"] == 1.0
-    assert g4_1["is_b2b_altitude"] == 1.0
-    assert g4_1["missing_team_min"] >= 20.0
-    assert g4_1["missing_team_usg"] > 10.0
+    g4_g2_1 = f1[(f1["game_id"] == "G4") & (f1["athlete_id"] == "G2")].iloc[0]
+    g4_g2_2 = f2[(f2["game_id"] == "G4") & (f2["athlete_id"] == "G2")].iloc[0]
+    g4_c1 = f1[(f1["game_id"] == "G4") & (f1["athlete_id"] == "C1")].iloc[0]
+
+    assert g4_g2_1["points_rate_fast"] == g4_g2_2["points_rate_fast"]
+    assert g4_g2_1["phys_pts_pm_fast"] == g4_g2_2["phys_pts_pm_fast"]
+    # Game 4 is Jan 6 after Jan 5 -> B2B at Denver altitude + STAR_G out!
+    assert g4_g2_1["is_b2b"] == 1.0
+    assert g4_g2_1["away_at_altitude"] == 1.0
+    assert g4_g2_1["is_b2b_altitude"] == 1.0
+    # Position-aware redistribution: SG sees PG out as same-pos, C sees PG out as other-pos!
+    assert g4_g2_1["missing_same_pos_min"] >= 20.0
+    assert g4_g2_1["missing_same_pos_usg"] > 10.0
+    assert g4_c1["missing_same_pos_min"] == 0.0
+    assert g4_c1["missing_other_pos_min"] >= 20.0
 
 
-def test_over_prob_monotonicity() -> None:
+def test_clean_team_box_excludes_allstar_and_computes_oliver_poss() -> None:
+    tb = pd.DataFrame([
+        # Valid OT NBA game (status_period=5 -> 53 min)
+        {
+            "game_id": "100", "season": 2025, "season_type": 2, "game_date": "2025-02-10",
+            "team_abbreviation": "BOS", "opponent_team_abbreviation": "DEN", "team_home_away": "home",
+            "team_score": 120, "opponent_team_score": 115,
+            "field_goals_made": 44, "field_goals_attempted": 92,
+            "three_point_field_goals_made": 15, "three_point_field_goals_attempted": 40,
+            "free_throws_made": 17, "free_throws_attempted": 22,
+            "offensive_rebounds": 10, "defensive_rebounds": 36, "total_rebounds": 46,
+            "turnovers": 12, "total_turnovers": 13, "sc_poss": 12.0,
+        },
+        {
+            "game_id": "100", "season": 2025, "season_type": 2, "game_date": "2025-02-10",
+            "team_abbreviation": "DEN", "opponent_team_abbreviation": "BOS", "team_home_away": "away",
+            "team_score": 115, "opponent_team_score": 120,
+            "field_goals_made": 42, "field_goals_attempted": 90,
+            "three_point_field_goals_made": 12, "three_point_field_goals_attempted": 34,
+            "free_throws_made": 19, "free_throws_attempted": 24,
+            "offensive_rebounds": 11, "defensive_rebounds": 34, "total_rebounds": 45,
+            "turnovers": 14, "total_turnovers": 15, "sc_poss": 11.0,
+        },
+        # All-Star game tagged season_type=2 -> MUST be filtered out!
+        {
+            "game_id": "999", "season": 2025, "season_type": 2, "game_date": "2025-02-16",
+            "team_abbreviation": "EAST", "opponent_team_abbreviation": "WEST", "team_home_away": "home",
+            "team_score": 211, "opponent_team_score": 186,
+            "field_goals_made": 80, "field_goals_attempted": 140,
+            "three_point_field_goals_made": 40, "three_point_field_goals_attempted": 90,
+            "free_throws_made": 11, "free_throws_attempted": 14,
+            "offensive_rebounds": 15, "defensive_rebounds": 40, "total_rebounds": 55,
+            "turnovers": 10, "total_turnovers": 10, "sc_poss": 18.0,
+        },
+    ])
+    sc = pd.DataFrame([{"game_id": "100", "status_period": 5.0, "neutral_site": False, "venue_address_city": "Boston", "season_type": 2}])
+    cleaned = clean_team_box(tb, schedule=sc)
+    assert set(cleaned["game_id"]) == {"100"}
+    # Dean Oliver poss ~ 104.6 in 53 min OT -> pace_48 ~ 94.7 (NOT sc_poss=12 or clamped 75!)
+    assert 100.0 <= float(cleaned["game_poss"].iloc[0]) <= 110.0
+    assert 90.0 <= float(cleaned["pace_48"].iloc[0]) <= 100.0
+    assert 105.0 <= float(cleaned["ortg"].iloc[0]) <= 120.0
+
+
+def test_over_prob_monotonicity_normal_and_nbinom() -> None:
     assert predict_over_prob(24.0, 7.0, 19.5) > predict_over_prob(24.0, 7.0, 24.5) > predict_over_prob(24.0, 7.0, 29.5)
+    assert (
+        predict_over_prob(2.5, 1.5, 0.5, dist="nbinom", nb_r=10.0)
+        > predict_over_prob(2.5, 1.5, 2.5, dist="nbinom", nb_r=10.0)
+        > predict_over_prob(2.5, 1.5, 4.5, dist="nbinom", nb_r=10.0)
+    )
+    assert (
+        predict_over_prob(24.0, 7.2, 19.5, dist="nbinom_het")
+        > predict_over_prob(24.0, 7.2, 24.5, dist="nbinom_het")
+        > predict_over_prob(24.0, 7.2, 29.5, dist="nbinom_het")
+    )
+    # Longshot tail probability supports custom unclipped bounds (e.g. 40+ points)
+    assert predict_over_prob(15.0, 5.5, 39.5, dist="nbinom_het", clip_bounds=(1e-4, 1.0 - 1e-4)) < 0.01
+    assert predict_spread_prob(5.0, 13.5, -2.5) > 0.5 > predict_spread_prob(5.0, 13.5, -8.5)
+    assert predict_total_prob(226.0, 18.0, 220.5) > 0.5 > predict_total_prob(226.0, 18.0, 232.5)
 
 
-def test_real_nba_e2e_oos() -> None:
+def test_real_nba_e2e_oos_symmetry_parity_and_live() -> None:
     pb_p = NBA_CACHE_DIR / "nba_player_box_all.parquet"
     tb_p = NBA_CACHE_DIR / "nba_team_box_all.parquet"
     if not (pb_p.exists() and tb_p.exists()):
         pytest.skip("local NBA cache absent")
-    pb = pd.read_parquet(pb_p)
-    tb = pd.read_parquet(tb_p)
-    feat = build_causal_nba_player_features(pb, team_box=tb)
-    models = fit_nba_player_prop_models(feat, train_max_season=2025)
-    ev = evaluate_nba_player_props_oos(models, feat, test_min_season=2026)
-    assert len(ev) == 6
-    # Every single NBA prop + minutes must strictly beat the simple rolling baseline OOS on 2026-27!
-    assert (ev["delta_mae"] < 0.0).all(), f"Expected all 6 NBA props to beat baseline:\n{ev}"
 
-    mdf = build_nba_match_features(tb)
-    mm = fit_nba_match_model(mdf, train_max_season=2025)
+    pb, tb, sc = load_nba_cache(NBA_CACHE_DIR)
+    pb = pb[pb["season"] >= 2016].copy()
+    tb = tb[tb["season"] >= 2016].copy()
+    sc = sc[sc["season"] >= 2016].copy()
+    tr = build_causal_team_ratings(tb, schedule=sc)
+    _, rost = build_causal_player_impact_and_roster(pb, schedule=sc)
+    mdf = build_nba_match_features(tb, schedule=sc, team_ratings=tr, team_roster=rost)
+
+    # Match model strict orientation symmetry on neutral equal-teams fixture
+    mm = fit_nba_match_model(mdf, train_max_season=2025, train_min_season=2017)
+    zero_row = mdf.iloc[[0]].copy()
+    for c in mdf.columns:
+        if pd.api.types.is_numeric_dtype(mdf[c]):
+            zero_row[c] = 0.0
+    zero_row["exp_pace_slow"] = 100.0
+    pf_zero = mm.predict_full(zero_row)
+    assert abs(float(pf_zero["pred_margin"].iloc[0])) < 1e-12
+    assert abs(float(pf_zero["p_home_win"].iloc[0]) - 0.5) < 1e-12
+
+    # Real 2026-2027 locked OOS match gate (must substantially beat v1's 11.511 MgnMAE / 15.315 TotMAE / 20.135 TotRMSE)
     mev = evaluate_nba_match_oos(mm, mdf, test_min_season=2026)
-    assert mev["n_games"] >= 500
+    assert mev["n_games"] >= 1500
+    assert mev["margin_mae"] < 11.20
+    assert mev["total_mae"] < 15.20
+    assert mev["total_rmse"] < 19.20
+    assert mev["win_logloss"] < 0.605
     assert mev["away_b2b_margin_boost"] > 0.0
+
+    # Player props fast Ridge path for CI speed + T-24h zero-starter-leak parity check
+    mp_oof = generate_oof_match_predictions(mdf)
+    fast_cfg = NBAPropConfig(use_lgbm=False)
+    feat = build_causal_nba_player_features(pb, schedule=sc, config=fast_cfg, team_ratings=tr, match_preds=mp_oof)
+    models_conf = fit_nba_player_prop_models(feat, train_max_season=2025, config=fast_cfg, mode="confirmed")
+    ev = evaluate_nba_player_props_oos(models_conf, feat, test_min_season=2026)
+    assert len(ev) == 6
+    assert (ev["delta_mae"] < 0.0).all(), f"Expected all 6 NBA props to beat baseline:\n{ev}"
+    # Every discrete counting prop's calibrated NegBin must beat flat Homoscedastic Normal on O/U LogLoss!
+    cnt_ev = ev[ev["prop"] != "minutes"]
+    assert (cnt_ev["ou_ll"] < cnt_ev["ou_ll_homo"]).all(), f"Expected NegBin < HomoNorm O/U LL:\n{cnt_ev}"
+
+    # Pre-lineup T-24h parity: mutating is_starter on 2026 rows MUST NOT alter pre_lineup predictions!
+    models_t24 = fit_nba_player_prop_models(feat, train_max_season=2025, config=fast_cfg, mode="pre_lineup")
+    sample_26 = feat[feat["season"] == 2026].head(100).copy()
+    p1 = models_t24.predict_frame(sample_26)
+    sample_26["is_starter"] = 1.0 - sample_26["is_starter"]
+    sample_26["st_x_blowout"] = 999.0
+    p2 = models_t24.predict_frame(sample_26)
+    assert np.allclose(p1["pred_minutes"].to_numpy(), p2["pred_minutes"].to_numpy(), atol=1e-12)
+    assert np.allclose(p1["pred_points"].to_numpy(), p2["pred_points"].to_numpy(), atol=1e-12)
+
+    # Live upcoming slate scorer offline test
+    if not sc.empty:
+        slate = score_upcoming_nba_slate(
+            pb, tb, sc, horizon_days=2, mode="pre_lineup", prop_config=fast_cfg, match_model=mm, prop_models=models_t24
+        )
+        assert slate["oos_proven"] is False
+        assert slate["n_matches"] >= 1
+        assert slate["n_players"] >= 10
