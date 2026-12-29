@@ -225,6 +225,17 @@ def load_nba_injury_reports(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> pd.DataF
     return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
 
+def load_nba_matchups_cache(
+    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load pre-aggregated per-game NBA Second Spectrum offensive & defensive matchup logs (2018-2027)."""
+    op = cache_dir / "nba_game_matchups_off_2018_2027.parquet"
+    dp = cache_dir / "nba_game_matchups_def_2018_2027.parquet"
+    mo = pd.read_parquet(op) if op.exists() else pd.DataFrame()
+    md = pd.read_parquet(dp) if dp.exists() else pd.DataFrame()
+    return mo, md
+
+
 def cache_health_summary(league: str = "nba", cache_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """Return freshness & coverage diagnostics for the local NBA or WNBA parquet cache."""
     lg = str(league).strip().lower()

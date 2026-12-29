@@ -45,6 +45,7 @@ from .ingest import (
     load_nba_cache,
     load_nba_hustle_cache,
     load_nba_injury_reports,
+    load_nba_matchups_cache,
     sync_league_data,
     sync_nba_data,
     sync_wnba_data,
@@ -67,6 +68,11 @@ from .match_model import (
     generate_oof_match_predictions,
     predict_spread_prob,
     predict_total_prob,
+)
+from .matchups import (
+    MATCHUP_DEF_DRAPM_WEIGHTS,
+    MATCHUP_LG_MEANS,
+    build_causal_matchup_tracking_ratings,
 )
 from .pbp import (
     PBP_REQUIRED_COLS,
@@ -138,7 +144,11 @@ __all__ = [
     "load_league_player_core",
     "load_nba_hustle_cache",
     "load_nba_injury_reports",
+    "load_nba_matchups_cache",
     "cache_health_summary",
+    "MATCHUP_DEF_DRAPM_WEIGHTS",
+    "MATCHUP_LG_MEANS",
+    "build_causal_matchup_tracking_ratings",
     "AgingDraftModel",
     "build_player_bio_table",
     "attach_causal_bio_features",
