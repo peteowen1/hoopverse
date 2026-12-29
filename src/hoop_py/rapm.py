@@ -52,6 +52,10 @@ class XRAPMConfig:
     ridge_lambda_def: float = 3500.0
     prior_box_weight: float = 0.55
     prior_epv_weight: float = 0.45
+    prior_def_hustle_weight: float = 0.0
+    prior_def_matchup_weight: float = 0.0
+    luck_adj_off_w: float = 0.25
+    luck_adj_def_w: float = 0.25
     min_stints_to_solve: int = 1500
     cg_tol: float = 1e-4
     cg_maxiter: int = 120
@@ -141,6 +145,37 @@ def extract_pbp_stints(
     sc_play = df["scoring_play"].fillna(False).astype(bool).to_numpy()
     sc_val = pd.to_numeric(df["score_value"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
     play_pts = np.where(sc_play, np.maximum(0.0, sc_val), 0.0)
+
+    # Strictly pre-release player-blind expected points per play (FG xpts_geo + FT league avg)
+    # Used for luck-adjusted stint RAPM (scrubbing opponent 3P%/FT% hot-shooting variance!)
+    if "play_xpts" in df.columns:
+        play_xpts = pd.to_numeric(df["play_xpts"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    else:
+        lg_ft = float(lcfg["prior_ft"])
+        is_fg = df["is_field_goal"].fillna(False).astype(bool).to_numpy() if "is_field_goal" in df.columns else np.zeros(n, dtype=bool)
+        is_ft = df["is_free_throw"].fillna(False).astype(bool).to_numpy() if "is_free_throw" in df.columns else np.zeros(n, dtype=bool)
+        xr_c = pd.to_numeric(df["coordinate_x_raw"], errors="coerce").fillna(25.0).to_numpy(dtype=np.float64) if "coordinate_x_raw" in df.columns else np.full(n, 25.0)
+        yr_c = pd.to_numeric(df["coordinate_y_raw"], errors="coerce").fillna(12.0).to_numpy(dtype=np.float64) if "coordinate_y_raw" in df.columns else np.full(n, 12.0)
+        dx_c = np.abs(xr_c - 25.0)
+        dy_c = np.clip(yr_c, -5.0, 90.0)
+        gdist = np.sqrt(dx_c * dx_c + np.maximum(0.0, dy_c) ** 2)
+        sdist = pd.to_numeric(df["shot_distance"], errors="coerce").fillna(pd.Series(gdist, index=df.index)).to_numpy(dtype=np.float64) if "shot_distance" in df.columns else gdist
+        pts_a = pd.to_numeric(df["points_attempted"], errors="coerce") if "points_attempted" in df.columns else pd.Series(np.nan, index=df.index)
+        txt_3 = df["text"].fillna("").astype(str).str.contains("three point|3-pt|3pt", case=False, regex=True) if "text" in df.columns else pd.Series(False, index=df.index)
+        is_3 = np.where(pts_a.notna(), (pts_a >= 3.0), txt_3)
+        # Clean empirical zone expected points (NBA vs WNBA)
+        is_nba = str(league).lower() == "nba"
+        x_rim = 1.26 if is_nba else 1.12
+        x_pnt = 0.88 if is_nba else 0.78
+        x_mid = 0.82 if is_nba else 0.76
+        x_c3 = 1.16 if is_nba else 1.08
+        x_ab3 = 1.05 if is_nba else 0.99
+        fg_x = np.where(
+            is_3,
+            np.where(dy_c <= 10.5, x_c3, x_ab3),
+            np.where(sdist <= 4.5, x_rim, np.where((sdist <= 11.0) & (dx_c <= 8.5), x_pnt, x_mid)),
+        )
+        play_xpts = np.where(is_fg, fg_x, np.where(is_ft, lg_ft, 0.0))
 
     is_sub = (
         df["is_substitution"].fillna(False).astype(bool).to_numpy()
@@ -289,14 +324,16 @@ def extract_pbp_stints(
             stint_start = p_len
             h_pts = 0.0
             a_pts = 0.0
+            h_xpts = 0.0
+            a_xpts = 0.0
             h_poss_set: set[int] = set()
             a_poss_set: set[int] = set()
 
             def _flush(end_sec: float) -> None:
                 nonlocal n_total_stints, n_valid_5v5, sec_total, sec_valid_5v5
-                nonlocal h_pts, a_pts, h_poss_set, a_poss_set
+                nonlocal h_pts, a_pts, h_xpts, a_xpts, h_poss_set, a_poss_set
                 dur = max(0.0, stint_start - end_sec)
-                if dur <= 0.0 and h_pts <= 0.0 and a_pts <= 0.0:
+                if dur <= 0.0 and h_pts <= 0.0 and a_pts <= 0.0 and h_xpts <= 0.0 and a_xpts <= 0.0:
                     return
                 n_total_stints += 1
                 sec_total += dur
@@ -318,12 +355,14 @@ def extract_pbp_stints(
                         ap = 0.5 * est_p
                     rows.append((
                         gid, szn, gd, per, ht, at, neut, po_f,
-                        dur, hp, ap, h_pts, a_pts,
+                        dur, hp, ap, h_pts, a_pts, h_xpts, a_xpts,
                         h5[0], h5[1], h5[2], h5[3], h5[4],
                         a5[0], a5[1], a5[2], a5[3], a5[4],
                     ))
                 h_pts = 0.0
                 a_pts = 0.0
+                h_xpts = 0.0
+                a_xpts = 0.0
                 h_poss_set = set()
                 a_poss_set = set()
 
@@ -331,7 +370,7 @@ def extract_pbp_stints(
             while idx < hi:
                 if is_sub[idx]:
                     c_sec = float(np.clip(q_rem[idx], 0.0, p_len))
-                    if c_sec < stint_start or h_pts > 0.0 or a_pts > 0.0:
+                    if c_sec < stint_start or h_pts > 0.0 or a_pts > 0.0 or h_xpts > 0.0 or a_xpts > 0.0:
                         _flush(c_sec)
                         stint_start = c_sec
                     # Apply all simultaneous substitutions at the exact same clock timestamp
@@ -351,13 +390,19 @@ def extract_pbp_stints(
                         idx += 1
                     continue
 
-                # Accumulate points & unique possessions
+                # Accumulate points, expected points & unique possessions
                 pts_i = play_pts[idx]
                 if pts_i > 0.0:
                     if tm_id[idx] == hid:
                         h_pts += pts_i
                     elif tm_id[idx] == aid_tm:
                         a_pts += pts_i
+                xpts_i = play_xpts[idx]
+                if xpts_i > 0.0:
+                    if tm_id[idx] == hid:
+                        h_xpts += xpts_i
+                    elif tm_id[idx] == aid_tm:
+                        a_xpts += xpts_i
                 pn = int(pnum[idx])
                 if pn > 0:
                     eo = off_id[idx] if off_id[idx] > 0 else tm_id[idx]
@@ -373,7 +418,7 @@ def extract_pbp_stints(
     cols = [
         "game_id", "season", "gdate", "period", "home_team", "away_team",
         "neutral_site", "is_playoffs",
-        "duration_sec", "home_poss", "away_poss", "home_pts", "away_pts",
+        "duration_sec", "home_poss", "away_poss", "home_pts", "away_pts", "home_xpts", "away_xpts",
         "h1", "h2", "h3", "h4", "h5", "a1", "a2", "a3", "a4", "a5",
     ]
     stints_df = pd.DataFrame(rows, columns=cols)
@@ -657,6 +702,8 @@ def build_causal_xrapm_ratings(
     *,
     player_impact: pd.DataFrame | None = None,
     pbp_epv_ratings: pd.DataFrame | None = None,
+    hustle_ratings: pd.DataFrame | None = None,
+    matchup_ratings: pd.DataFrame | None = None,
     schedule: pd.DataFrame | None = None,
     league: str = "nba",
     config: XRAPMConfig | None = None,
@@ -708,6 +755,16 @@ def build_causal_xrapm_ratings(
                 float(r.pbp_def_pm) + 0.5 * float(r.pbp_reb_pm),
             )
 
+    hustle_def_map: dict[tuple[str, str], float] = {}
+    if hustle_ratings is not None and not hustle_ratings.empty and "hustle_def_pm" in hustle_ratings.columns:
+        for r in hustle_ratings[["game_id", "athlete_id", "hustle_def_pm"]].itertuples(index=False):
+            hustle_def_map[(str(r.game_id), str(r.athlete_id))] = float(r.hustle_def_pm)
+
+    matchup_def_map: dict[tuple[str, str], float] = {}
+    if matchup_ratings is not None and not matchup_ratings.empty and "matchup_def_dpts100" in matchup_ratings.columns:
+        for r in matchup_ratings[["game_id", "athlete_id", "matchup_def_dpts100"]].itertuples(index=False):
+            matchup_def_map[(str(r.game_id), str(r.athlete_id))] = float(r.matchup_def_dpts100)
+
     pb_gdays = pb_act["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
     pb_gids = pb_act["game_id"].to_numpy()
     pb_aids = pb_act["athlete_id"].to_numpy()
@@ -721,21 +778,24 @@ def build_causal_xrapm_ratings(
     a_poss = np.maximum(0.0, st["away_poss"].to_numpy(dtype=np.float64))
     h_pts = st["home_pts"].to_numpy(dtype=np.float64)
     a_pts = st["away_pts"].to_numpy(dtype=np.float64)
+    has_xpts = ("home_xpts" in st.columns) and ("away_xpts" in st.columns)
+    h_xpts = st["home_xpts"].to_numpy(dtype=np.float64) if has_xpts else h_pts
+    a_xpts = st["away_xpts"].to_numpy(dtype=np.float64) if has_xpts else a_pts
+    w_la_off = float(cfg.luck_adj_off_w) if has_xpts else 0.0
+    w_la_def = float(cfg.luck_adj_def_w) if has_xpts else 0.0
+    h_pts_off = (1.0 - w_la_off) * h_pts + w_la_off * h_xpts
+    a_pts_off = (1.0 - w_la_off) * a_pts + w_la_off * a_xpts
+    h_pts_def = (1.0 - w_la_def) * h_pts + w_la_def * h_xpts
+    a_pts_def = (1.0 - w_la_def) * a_pts + w_la_def * a_xpts
     is_neut = st["neutral_site"].to_numpy(dtype=bool)
 
-    # Filter to stints with > 0 possessions for offense/defense observations
-    # Build two observation streams (home_off vs away_def, away_off vs home_def)
-    # Parameter vector theta of length 2*n_p + 2:
-    #   [0 .. n_p-1]       : offensive rating (+ = better offense)
-    #   [n_p .. 2*n_p-1]   : defensive allowed (+ = WORSE defense; flipped on output!)
-    #   [2*n_p]            : global league intercept delta
-    #   [2*n_p + 1]        : HCA per 100 poss
     dim = 2 * n_p + 2
     idx_mu = 2 * n_p
     idx_hca = 2 * n_p + 1
 
     obs_days_list: list[np.ndarray] = []
-    obs_y_list: list[np.ndarray] = []
+    obs_y_off_list: list[np.ndarray] = []
+    obs_y_def_list: list[np.ndarray] = []
     obs_poss_list: list[np.ndarray] = []
     obs_rows_off: list[np.ndarray] = []
     obs_rows_def: list[np.ndarray] = []
@@ -744,7 +804,8 @@ def build_causal_xrapm_ratings(
     m_h = h_poss > 0.25
     if m_h.any():
         obs_days_list.append(st_gdays[m_h])
-        obs_y_list.append(np.clip(100.0 * (h_pts[m_h] / h_poss[m_h]) - mu_lg, -180.0, 220.0))
+        obs_y_off_list.append(np.clip(100.0 * (h_pts_off[m_h] / h_poss[m_h]) - mu_lg, -180.0, 220.0))
+        obs_y_def_list.append(np.clip(100.0 * (h_pts_def[m_h] / h_poss[m_h]) - mu_lg, -180.0, 220.0))
         obs_poss_list.append(h_poss[m_h])
         obs_rows_off.append(h_cols[m_h])
         obs_rows_def.append(a_cols[m_h])
@@ -753,14 +814,16 @@ def build_causal_xrapm_ratings(
     m_a = a_poss > 0.25
     if m_a.any():
         obs_days_list.append(st_gdays[m_a])
-        obs_y_list.append(np.clip(100.0 * (a_pts[m_a] / a_poss[m_a]) - mu_lg, -180.0, 220.0))
+        obs_y_off_list.append(np.clip(100.0 * (a_pts_off[m_a] / a_poss[m_a]) - mu_lg, -180.0, 220.0))
+        obs_y_def_list.append(np.clip(100.0 * (a_pts_def[m_a] / a_poss[m_a]) - mu_lg, -180.0, 220.0))
         obs_poss_list.append(a_poss[m_a])
         obs_rows_off.append(a_cols[m_a])
         obs_rows_def.append(h_cols[m_a])
         obs_hca_list.append(np.where(is_neut[m_a], 0.0, -0.5))
 
     obs_days = np.concatenate(obs_days_list)
-    obs_y = np.concatenate(obs_y_list)
+    obs_y_off = np.concatenate(obs_y_off_list)
+    obs_y_def = np.concatenate(obs_y_def_list)
     obs_poss = np.concatenate(obs_poss_list)
     obs_off = np.vstack(obs_rows_off)
     obs_def = np.vstack(obs_rows_def)
@@ -769,12 +832,14 @@ def build_causal_xrapm_ratings(
     # Sort all stint observations chronologically by day
     order = np.argsort(obs_days, kind="mergesort")
     obs_days = obs_days[order]
-    obs_y = obs_y[order]
+    obs_y_off = obs_y_off[order]
+    obs_y_def = obs_y_def[order]
     obs_poss = obs_poss[order]
     obs_off = obs_off[order]
     obs_def = obs_def[order]
     obs_hca = obs_hca[order]
     n_obs = len(obs_days)
+    asymmetric_la = abs(w_la_off - w_la_def) > 1e-6
 
     # Pre-build sparse design matrix X_all once (shape [n_obs, dim], 12 non-zeros per row!)
     row_ids = np.repeat(np.arange(n_obs, dtype=np.int32), 12)
@@ -808,6 +873,7 @@ def build_causal_xrapm_ratings(
 
     theta_cur = np.zeros(dim, dtype=np.float64)
     theta_cur[idx_hca] = hca_prior
+    theta_def_cur = theta_cur.copy()
     last_solve_day: int | None = None
     obs_cursor = 0
     decay_rate = np.log(2.0) / cfg.half_life_days
@@ -851,10 +917,10 @@ def build_causal_xrapm_ratings(
             w = obs_poss[start_o:obs_cursor] * np.exp(-decay_rate * dt)
 
             X_sub = X_all[start_o:obs_cursor]
-            y_sub = obs_y[start_o:obs_cursor]
+            y_off_sub = obs_y_off[start_o:obs_cursor]
             # Residualize target against prior theta_0 so CG solves for delta = theta - theta_0!
-            r_y = y_sub - X_sub.dot(theta_0)
-            rhs = X_sub.T.dot(w * r_y)
+            base_pred_0 = X_sub.dot(theta_0)
+            rhs_off = X_sub.T.dot(w * (y_off_sub - base_pred_0))
 
             # Symmetric positive definite LinearOperator: A(v) = X^T (w * (X v)) + lam * v
             def _matvec(v: np.ndarray) -> np.ndarray:
@@ -865,39 +931,51 @@ def build_causal_xrapm_ratings(
             diag_A = np.asarray(X_sub.power(2).T.dot(w)).ravel() + lam_vec
             M_op = sparse.linalg.LinearOperator((dim, dim), matvec=lambda v: v / diag_A, dtype=np.float64)
 
-            x0 = theta_cur - theta_0
-            delta, _ = cg(A_op, rhs, x0=x0, rtol=cfg.cg_tol, maxiter=cfg.cg_maxiter, M=M_op)
-            theta_cur = theta_0 + delta
-            # Center offensive and defensive player effects at 0 to prevent intercept drift
+            delta_o, _ = cg(A_op, rhs_off, x0=(theta_cur - theta_0), rtol=cfg.cg_tol, maxiter=cfg.cg_maxiter, M=M_op)
+            theta_cur = theta_0 + delta_o
             theta_cur[:n_p] -= float(np.mean(theta_cur[:n_p]))
             theta_cur[n_p:2 * n_p] -= float(np.mean(theta_cur[n_p:2 * n_p]))
+
+            if asymmetric_la:
+                y_def_sub = obs_y_def[start_o:obs_cursor]
+                rhs_def = X_sub.T.dot(w * (y_def_sub - base_pred_0))
+                delta_d, _ = cg(A_op, rhs_def, x0=(theta_def_cur - theta_0), rtol=cfg.cg_tol, maxiter=cfg.cg_maxiter, M=M_op)
+                theta_def_cur = theta_0 + delta_d
+                theta_def_cur[:n_p] -= float(np.mean(theta_def_cur[:n_p]))
+                theta_def_cur[n_p:2 * n_p] -= float(np.mean(theta_def_cur[n_p:2 * n_p]))
+            else:
+                theta_def_cur = theta_cur
             last_solve_day = day_int
         elif last_solve_day is None:
             # Before min_stints_to_solve, emit pure causal prior
             theta_cur[:n_p] = prior_off
             theta_cur[n_p:2 * n_p] = prior_def_allow
+            theta_def_cur = theta_cur
 
         # Emit strictly causal pre-game xRAPM for every player on day_int
         sl = pb_aidx[lo:hi]
         x_off = theta_cur[sl]
-        x_def = -theta_cur[n_p + sl]  # Flip sign: +xrapm_def = BETTER defender!
+        x_def = -theta_def_cur[n_p + sl]  # Flip sign: +xrapm_def = BETTER defender!
         out_off[lo:hi] = np.clip(x_off, -10.0, 12.0)
         out_def[lo:hi] = np.clip(x_def, -8.0, 10.0)
         out_net[lo:hi] = np.clip(x_off + x_def, -14.0, 16.0)
         out_poss[lo:hi] = player_poss_eff[sl]
 
-        # Update causal Box + PBP EPV prior vector ONLY AFTER emitting day_int
-        # Note: box_map & epv_map are ALREADY strictly pre-game (< day_int) on their rows,
-        # so updating prior_off / prior_def_allow here ensures they are strictly <= day_int
-        # for future cutoffs (> day_int)!
+        # Update causal Box + PBP EPV (+ optional defensive Hustle & Matchup) prior vector ONLY AFTER emitting day_int
         for idx in range(lo, hi):
             pi = int(pb_aidx[idx])
             k = (pb_gids[idx], pb_aids[idx])
             b_val = box_map.get(k, 0.0)
             e_off, e_def = epv_map.get(k, (0.0, 0.0))
-            # Scale prior gently into per-100-possession RAPM units (~0.45x box + ~0.35x epv)
+            h_def = hustle_def_map.get(k, 0.0)
+            m_def = matchup_def_map.get(k, 0.0)
             p_o = cfg.prior_box_weight * (0.28 * b_val) + cfg.prior_epv_weight * (0.55 * e_off)
-            p_d = cfg.prior_box_weight * (0.17 * b_val) + cfg.prior_epv_weight * (0.45 * e_def)
+            p_d = (
+                cfg.prior_box_weight * (0.17 * b_val)
+                + cfg.prior_epv_weight * (0.45 * e_def)
+                + cfg.prior_def_hustle_weight * h_def
+                + cfg.prior_def_matchup_weight * m_def
+            )
             prior_off[pi] = float(np.clip(p_o, -6.0, 8.0))
             prior_def_allow[pi] = float(np.clip(-p_d, -6.0, 6.0))
 

@@ -1,12 +1,14 @@
-# `hoopverse` — Architecture (`v4.0`, Men's NBA + Women's WNBA)
+# `hoopverse` — Architecture (`v6.0`, Men's NBA + Women's WNBA)
 
-`hoopverse` is Pete's strictly causal, 100% market-free basketball modeling engine covering **both Men's NBA (`2002–2027`, 48 min) and Women's WNBA (`2002–2026`, 40 min)** across ratings, 5-on-5 stint Bayesian xRAPM, match outcomes, player props, Dual-Track Shot Expected Points (`xpts_geo` + `xpts_full`), canonical Expected Possession Value (`epv_geo`), and Dual-Track Structural Win Probability (`wp_neutral` + `wp_full`) & Fair Clutch WPA.
+`hoopverse` is Pete's strictly causal, 100% market-free basketball modeling engine covering **both Men's NBA (`2002–2027`, 48 min) and Women's WNBA (`2002–2026`, 40 min)** across ratings, luck-adjusted 5-on-5 stint Bayesian xRAPM, DARKO bio/aging/per-stat decay, empirical Hustle & Second Spectrum Matchup defense, `T-60m` official NBA injury parity, match outcomes, player props, Dual-Track Shot Expected Points (`xpts_geo` + `xpts_full`), canonical Expected Possession Value (`epv_geo`), and Dual-Track Structural Win Probability (`wp_neutral` + `wp_full`) & Fair Clutch WPA.
 
 ## 1. Unified Multi-League Data Flow
 
 ```
 sportsdataverse-data (hoopR NBA + wehoop WNBA GitHub Releases)
   • player_box, team_box, schedule, play_by_play (170 identical cols across NBA & WNBA)
+  • espn_{nba,wnba}_player_core (DOB/height/draft), nba_stats_game_hustle (2016-2027),
+    nba_stats_game_matchups (2018-2027), nba_stats_injury_report (2019-2027 hourly ET)
         │  src/hoop_py/ingest.py  -> C:\dev\local_odds_cache\{nba,wnba}\
         ▼
 Clean League Layer (src/hoop_py/constants.py & src/hoop_py/pbp.py)
@@ -18,21 +20,24 @@ Clean League Layer (src/hoop_py/constants.py & src/hoop_py/pbp.py)
         │
         ├───────────────────────────────┬───────────────────────────────┐
         ▼                               ▼                               ▼
-Causal Ratings & xRAPM v4       Match & Player Props v4         Dual-Track In-Game Engine v3
-(ratings.py & rapm.py)          (match_model.py,                (epv.py & wpa.py —
-  • 2H (28d/150d) opp-adj        player_props.py, live.py)       Playbook Section 11)
-    Multi-RHS Cholesky Ridge      • Antisymmetric Margin +        • Layer 1: xpts_geo (blind)
-    (ORtg/DRtg/Pace/4-Factors)      Team xRAPM (Off/Def/Net) +      + xpts_full (causal shooter)
-  • 5v5 Stint Extraction            Recency-Weighted Physics      • Layer 2: epv_geo (sole
-    (r=0.999 vs box minutes)        Total + Het Margin SD + WP      canonical rating ledger ->
-  • Bi-weekly Sparse-CG           • Hierarchical EB Shrinkage       5-pillar Player EPV Ledger)
-    Bayesian Off/Def xRAPM          (fast->slow->career->prior)   • Layer 3: wp_neutral (0-0
-    regularized to causal           + Shot-Vol/Eff + PBP EPV +      exact 0.50, 0.5*EPV half-
-    Box + PBP EPV prior             xRAPM + Opp xRAPM Def           poss threat) + wp_full
-  • Pre-tipoff Active/Missing       + Hybrid Ridge/0.5x LGBM        (+ OOF pre-match strength)
-    Roster xRAPM & Impact           + Heteroscedastic NegBin        -> Fair Clutch WPA Ledger
-                                    (nbinom_het) & HetNorm
-                                  • Live ESPN injury & slate
+Causal Ratings & xRAPM v6       Match & Player Props v6         Dual-Track In-Game Engine v3
+(ratings.py, rapm.py,           (match_model.py,                (epv.py & wpa.py —
+ bio_aging.py, matchups.py,      player_props.py, live.py)       Playbook Section 11)
+ injuries.py)                     • Antisymmetric Margin +        • Layer 1: xpts_geo (blind)
+  • 2H (28d/150d) opp-adj           Luck-Adjusted Team xRAPM        + xpts_full (causal shooter)
+    Multi-RHS Cholesky Ridge        + Recency-Weighted Physics    • Layer 2: epv_geo (sole
+    (ORtg/DRtg/Pace/4-Factors)      Total + Het Margin SD + WP      canonical rating ledger ->
+  • 5v5 xPts Stint Extraction     • Hierarchical EB Shrinkage       5-pillar Player EPV Ledger)
+    (r=0.998 vs box minutes;        + DARKO Per-Stat Optimal HLs  • Layer 3: wp_neutral (0-0
+     home_xpts/home_pts=0.9997)     (10g min/vol/ast, 18g box,      exact 0.50, 0.5*EPV half-
+  • Bi-weekly Sparse-CG             250g/60g/60g 3P%/2P%/FT%)       poss threat) + wp_full
+    Luck-Adjusted Off/Def xRAPM   • Rotation-Only / T-60m           (+ OOF pre-match strength)
+    (w=0.25 default; opt-in         Conservation-of-Possessions     -> Fair Clutch WPA Ledger
+     Hustle + Matchup def prior)    Team Shares + Bio + Hustle
+  • Empirical DRAPM Ridge           + Hybrid Ridge/0.5x LGBM
+    Hustle (r=+0.388) + Matchup     + Heteroscedastic NegBin
+    (r=+0.462; 50/50 r=+0.504)      (nbinom_het) & HetNorm
+  • Strict T-60m Injury Parity    • Live ESPN injury & slate
                                     exporter (oos_proven=false)
 ```
 

@@ -52,6 +52,7 @@ POS_IDX: dict[str, int] = {"G": 0, "F": 1, "C": 2}
 
 MIN_FEATS_CONFIRMED: tuple[str, ...] = (
     "min_ewma_fast",
+    "min_ewma_opt",
     "min_ewma_slow",
     "min_ewma_career",
     "min_sd_slow",
@@ -89,6 +90,7 @@ MIN_FEATS_CONFIRMED: tuple[str, ...] = (
 
 MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
     "min_ewma_fast",
+    "min_ewma_opt",
     "min_ewma_slow",
     "min_ewma_career",
     "min_sd_slow",
@@ -132,6 +134,11 @@ class NBAPropConfig:
     fast_hl: float = 5.0
     slow_hl: float = 20.0
     career_hl: float = 60.0
+    opt_fast_hl: float = 10.0  # DARKO optimal HL for minutes, FGA, 3PA, USG, AST (fitted 2019-24 -> Val25)
+    opt_med_hl: float = 18.0   # DARKO optimal HL for PTS, REB, 3PM, PRA, FTA
+    fg2_eff_hl: float = 60.0   # DARKO optimal 2P% shooting efficiency HL (k=75 shots)
+    fg3_eff_hl: float = 250.0  # DARKO optimal 3P% shooting efficiency HL (k=300 shots — 25x slower than 3PA!)
+    ft_eff_hl: float = 60.0    # DARKO optimal FT% shooting efficiency HL (k=30 shots)
     prior_k_fast: float = 3.0
     prior_k_slow: float = 8.0
     ridge_alpha: float = 150.0
@@ -481,7 +488,11 @@ def build_causal_nba_player_features(
     df = 0.5 ** (1.0 / cfg.fast_hl)
     ds = 0.5 ** (1.0 / cfg.slow_hl)
     dc = 0.5 ** (1.0 / cfg.career_hl)
-    d_eff = 0.5 ** (1.0 / 45.0)
+    d_opt_f = 0.5 ** (1.0 / cfg.opt_fast_hl)
+    d_opt_m = 0.5 ** (1.0 / cfg.opt_med_hl)
+    d_fg2 = 0.5 ** (1.0 / cfg.fg2_eff_hl)
+    d_fg3 = 0.5 ** (1.0 / cfg.fg3_eff_hl)
+    d_ft = 0.5 ** (1.0 / cfg.ft_eff_hl)
     d_opp = 0.5 ** (1.0 / 15.0)
     kf = cfg.prior_k_fast
     ks = cfg.prior_k_slow
@@ -491,15 +502,18 @@ def build_causal_nba_player_features(
     last_pos = np.full(n_pl, 1, dtype=np.int32)
 
     min_f_n = np.zeros(n_pl); min_f_d = np.zeros(n_pl)
+    min_o_n = np.zeros(n_pl); min_o_d = np.zeros(n_pl)
     min_s_n = np.zeros(n_pl); min_s_d = np.zeros(n_pl); min_sq_s_n = np.zeros(n_pl)
     min_c_n = np.zeros(n_pl); min_c_d = np.zeros(n_pl)
     st_f_n = np.zeros(n_pl); st_f_d = np.zeros(n_pl)
     st_s_n = np.zeros(n_pl); st_s_d = np.zeros(n_pl)
 
     wmin_f = np.zeros(n_pl); wmin_s = np.zeros(n_pl); wmin_c = np.zeros(n_pl)
+    wmin_of = np.zeros(n_pl); wmin_om = np.zeros(n_pl)
     stat_f = np.zeros((n_pl, 5)); stat_s = np.zeros((n_pl, 5)); stat_c = np.zeros((n_pl, 5))
+    stat_o = np.zeros((n_pl, 5))  # per-stat DARKO optimal HL (ast=10g, pts/reb/3pm/pra=18g)
     stat_raw_s = np.zeros((n_pl, 5)); stat_raw_sq_s = np.zeros((n_pl, 5))
-    vol_f = np.zeros((n_pl, 8)); vol_s = np.zeros((n_pl, 8))
+    vol_f = np.zeros((n_pl, 8)); vol_s = np.zeros((n_pl, 8)); vol_o = np.zeros((n_pl, 5)); vol_c = np.zeros((n_pl, 5))
     fg2_m_e = np.zeros(n_pl); fg2_a_e = np.zeros(n_pl)
     fg3_m_e = np.zeros(n_pl); fg3_a_e = np.zeros(n_pl)
     ft_m_e = np.zeros(n_pl); ft_a_e = np.zeros(n_pl)
@@ -532,16 +546,16 @@ def build_causal_nba_player_features(
     out_pos = np.empty(n_act, dtype=np.int32)
     out_nprev = np.empty(n_act, dtype=np.int32)
 
-    # Scalar float features stored in a single 2D matrix [n_act, 61] for ultra-fast writes
+    # Scalar float features stored in a single 2D matrix for ultra-fast writes
     SCALAR_NAMES: tuple[str, ...] = (
         "is_starter", "starter_rate_fast", "starter_rate_slow",
-        "min_ewma_fast", "min_ewma_slow", "min_ewma_career", "min_sd_slow",
+        "min_ewma_fast", "min_ewma_opt", "min_ewma_slow", "min_ewma_career", "min_sd_slow",
         "days_since_player_last", "returning_from_absence",
-        "usg_pm_fast", "usg_pm_slow",
-        "fga_pm_fast", "fga_pm_slow", "fg3a_pm_fast", "fg3a_pm_slow", "fta_pm_fast", "fta_pm_slow",
+        "usg_pm_fast", "usg_pm_opt", "usg_pm_slow",
+        "fga_pm_fast", "fga_pm_opt", "fga_pm_slow", "fg3a_pm_fast", "fg3a_pm_opt", "fg3a_pm_slow", "fta_pm_fast", "fta_pm_slow",
         "oreb_pm_slow", "dreb_pm_slow", "foul_pm_slow",
         "fg2_pct_shrunk", "fg3_pct_shrunk", "ft_pct_shrunk",
-        "phys_pts_pm_fast", "phys_pts_pm_slow", "phys_fg3m_pm_fast", "phys_fg3m_pm_slow", "pts_luck_resid",
+        "phys_pts_pm_fast", "phys_pts_pm_opt", "phys_pts_pm_slow", "phys_fg3m_pm_fast", "phys_fg3m_pm_opt", "phys_fg3m_pm_slow", "pts_luck_resid",
         "missing_team_min", "missing_team_usg",
         "missing_same_pos_min", "missing_same_pos_usg", "missing_same_pos_reb",
         "missing_same_pos_ast", "missing_same_pos_fg3a", "missing_same_pos_starters", "missing_other_pos_min",
@@ -555,6 +569,7 @@ def build_causal_nba_player_features(
     S_mat = np.empty((n_act, len(SCALAR_NAMES)), dtype=np.float64)
     # 5-prop 2D output matrices (zero per-row f-string dict lookups!)
     P_rf = np.empty((n_act, 5), dtype=np.float64)
+    P_ro = np.empty((n_act, 5), dtype=np.float64)
     P_rs = np.empty((n_act, 5), dtype=np.float64)
     P_rc = np.empty((n_act, 5), dtype=np.float64)
     P_raws = np.empty((n_act, 5), dtype=np.float64)
@@ -631,9 +646,10 @@ def build_causal_nba_player_features(
 
             away_alt = 1.0 if (is_home[idx] < 0.5 and oa_s in alt_teams) else 0.0
 
-            # Hierarchical Empirical Bayes shrinkage (career -> prior, slow -> career, fast -> slow)
+            # Hierarchical Empirical Bayes shrinkage (career -> prior, slow -> career, fast -> slow, opt -> career)
             # Eliminates permanent downward shrinkage bias on 30+ min stars while smoothing rookies!
             mc = (min_c_n[p_i] + 6.0 * min_prior) / (min_c_d[p_i] + 6.0)
+            mo_m = (min_o_n[p_i] + 2.0 * mc) / (min_o_d[p_i] + 2.0)
             ms = (min_s_n[p_i] + ks * mc) / (min_s_d[p_i] + ks)
             mf = (min_f_n[p_i] + kf * ms) / (min_f_d[p_i] + kf)
             if min_s_d[p_i] > 1.5:
@@ -649,6 +665,7 @@ def build_causal_nba_player_features(
             ret_abs = 1.0 if (lp >= 0 and 10 <= (day_int - lp) <= 90) else 0.0
 
             wf, ws, wc = wmin_f[p_i], wmin_s[p_i], wmin_c[p_i]
+            wof, wom = wmin_of[p_i], wmin_om[p_i]
             kv_s = 120.0
             fga_s = (vol_s[p_i, 0] + kv_s * 0.36) / (ws + kv_s)
             fga_f = (vol_f[p_i, 0] + kf_m * fga_s) / (wf + kf_m)
@@ -664,13 +681,28 @@ def build_causal_nba_player_features(
             usg_f = (vol_f[p_i, 6] + kf_m * usg_s) / (wf + kf_m)
             foul_s = (vol_s[p_i, 7] + kv_s * 0.085) / (ws + kv_s)
 
-            fg2_p = (fg2_m_e[p_i] + 50.0 * 0.545) / (fg2_a_e[p_i] + 50.0)
-            fg3_p = (fg3_m_e[p_i] + 75.0 * 0.363) / (fg3_a_e[p_i] + 75.0)
-            ft_p = (ft_m_e[p_i] + 35.0 * 0.785) / (ft_a_e[p_i] + 35.0)
+            # DARKO optimal-HL volume features (fga, fg2a, fg3a, usg at 10g; fta at 18g, shrunk k=40m -> career)
+            fga_c = (vol_c[p_i, 0] + 180.0 * 0.36) / (wc + 180.0)
+            fg2a_c = (vol_c[p_i, 1] + 180.0 * 0.22) / (wc + 180.0)
+            fg3a_c = (vol_c[p_i, 2] + 180.0 * 0.14) / (wc + 180.0)
+            fta_c = (vol_c[p_i, 3] + 180.0 * 0.09) / (wc + 180.0)
+            usg_c = (vol_c[p_i, 4] + 180.0 * 0.44) / (wc + 180.0)
+            fga_o = (vol_o[p_i, 0] + 40.0 * fga_c) / (wof + 40.0)
+            fg2a_o = (vol_o[p_i, 1] + 40.0 * fg2a_c) / (wof + 40.0)
+            fg3a_o = (vol_o[p_i, 2] + 40.0 * fg3a_c) / (wof + 40.0)
+            fta_o = (vol_o[p_i, 3] + 40.0 * fta_c) / (wom + 40.0)
+            usg_o = (vol_o[p_i, 4] + 40.0 * usg_c) / (wof + 40.0)
+
+            # DARKO per-stat optimal shooting efficiency decay & shrinkage (2P k=75/60g, 3P k=300/250g, FT k=30/60g)
+            fg2_p = (fg2_m_e[p_i] + 75.0 * 0.545) / (fg2_a_e[p_i] + 75.0)
+            fg3_p = (fg3_m_e[p_i] + 300.0 * 0.363) / (fg3_a_e[p_i] + 300.0)
+            ft_p = (ft_m_e[p_i] + 30.0 * float(lcfg["prior_ft"])) / (ft_a_e[p_i] + 30.0)
 
             phys_pts_f = 2.0 * fg2a_f * fg2_p + 3.0 * fg3a_f * fg3_p + fta_f * ft_p
+            phys_pts_o = 2.0 * fg2a_o * fg2_p + 3.0 * fg3a_o * fg3_p + fta_o * ft_p
             phys_pts_s = 2.0 * fg2a_s * fg2_p + 3.0 * fg3a_s * fg3_p + fta_s * ft_p
             phys_fg3_f = fg3a_f * fg3_p
+            phys_fg3_o = fg3a_o * fg3_p
             phys_fg3_s = fg3a_s * fg3_p
 
             marr = miss_pos_by_gt[(gid, ti)]
@@ -697,8 +729,10 @@ def build_causal_nba_player_features(
                 ptot = pt_pts + po_pts
                 pm_s = pt_pts - po_pts
 
-            # Vectorized 5-prop rates for player p_i (Hierarchical EB shrinkage: career -> prior, slow -> career, fast -> slow)
+            # Vectorized 5-prop rates for player p_i (Hierarchical EB shrinkage: career -> prior, slow/opt -> career, fast -> slow)
             rc_v = (stat_c[p_i] + 180.0 * prop_priors_pm) / (wc + 180.0)
+            w_opt_v = np.array([wom, wom, wof, wom, wom], dtype=np.float64)
+            ro_v = (stat_o[p_i] + 40.0 * rc_v) / (w_opt_v + 40.0)
             rs_v = (stat_s[p_i] + ks_m * rc_v) / (ws + ks_m)
             rf_v = (stat_f[p_i] + kf_m * rs_v) / (wf + kf_m)
             raw_s_v = (stat_raw_s[p_i] + 3.0 * rc_v * mc) / (min_s_d[p_i] + 3.0)
@@ -723,13 +757,13 @@ def build_causal_nba_player_features(
 
             S_mat[c] = (
                 is_starter[idx], stf, sts,
-                mf, ms, mc, msd,
+                mf, mo_m, ms, mc, msd,
                 dsl, ret_abs,
-                usg_f, usg_s,
-                fga_f, fga_s, fg3a_f, fg3a_s, fta_f, fta_s,
+                usg_f, usg_o, usg_s,
+                fga_f, fga_o, fga_s, fg3a_f, fg3a_o, fg3a_s, fta_f, fta_s,
                 oreb_s, dreb_s, foul_s,
                 fg2_p, fg3_p, ft_p,
-                phys_pts_f, phys_pts_s, phys_fg3_f, phys_fg3_s, float(rf_v[0]) - phys_pts_f,
+                phys_pts_f, phys_pts_o, phys_pts_s, phys_fg3_f, phys_fg3_o, phys_fg3_s, float(rf_v[0]) - phys_pts_f,
                 m_tot_min, m_tot_usg,
                 m_sp_min, m_sp_usg, m_sp_reb, m_sp_ast, m_sp_fg3a, m_sp_st, m_op_min,
                 ep_s, ep_f,
@@ -740,6 +774,7 @@ def build_causal_nba_player_features(
                 mins_raw[idx], pts[idx], reb[idx], ast[idx], fg3m[idx], pra[idx],
             )
             P_rf[c] = rf_v
+            P_ro[c] = ro_v
             P_rs[c] = rs_v
             P_rc[c] = rc_v
             P_raws[c] = raw_s_v
@@ -770,6 +805,8 @@ def build_causal_nba_player_features(
 
             min_f_n[p_i] = df * min_f_n[p_i] + m48
             min_f_d[p_i] = df * min_f_d[p_i] + 1.0
+            min_o_n[p_i] = d_opt_f * min_o_n[p_i] + m48
+            min_o_d[p_i] = d_opt_f * min_o_d[p_i] + 1.0
             min_s_n[p_i] = ds * min_s_n[p_i] + m48
             min_s_d[p_i] = ds * min_s_d[p_i] + 1.0
             min_sq_s_n[p_i] = ds * min_sq_s_n[p_i] + m48 * m48
@@ -784,24 +821,32 @@ def build_causal_nba_player_features(
             wmin_f[p_i] = df * wmin_f[p_i] + m
             wmin_s[p_i] = ds * wmin_s[p_i] + m
             wmin_c[p_i] = dc * wmin_c[p_i] + m
+            wmin_of[p_i] = d_opt_f * wmin_of[p_i] + m
+            wmin_om[p_i] = d_opt_m * wmin_om[p_i] + m
 
             svals = np.array([pts[idx], reb[idx], ast[idx], fg3m[idx], pra[idx]], dtype=np.float64)
             stat_f[p_i] = df * stat_f[p_i] + svals
             stat_s[p_i] = ds * stat_s[p_i] + svals
             stat_c[p_i] = dc * stat_c[p_i] + svals
+            d_s_opt = np.array([d_opt_m, d_opt_m, d_opt_f, d_opt_m, d_opt_m], dtype=np.float64)
+            stat_o[p_i] = d_s_opt * stat_o[p_i] + svals
             stat_raw_s[p_i] = ds * stat_raw_s[p_i] + svals
             stat_raw_sq_s[p_i] = ds * stat_raw_sq_s[p_i] + svals * svals
 
             vvals = np.array([fga[idx], fg2a[idx], fg3a[idx], fta[idx], oreb[idx], dreb[idx], usg[idx], fouls[idx]], dtype=np.float64)
             vol_f[p_i] = df * vol_f[p_i] + vvals
             vol_s[p_i] = ds * vol_s[p_i] + vvals
+            vo_vals = np.array([fga[idx], fg2a[idx], fg3a[idx], fta[idx], usg[idx]], dtype=np.float64)
+            d_v_opt = np.array([d_opt_f, d_opt_f, d_opt_f, d_opt_m, d_opt_f], dtype=np.float64)
+            vol_o[p_i] = d_v_opt * vol_o[p_i] + vo_vals
+            vol_c[p_i] = dc * vol_c[p_i] + vo_vals
 
-            fg2_m_e[p_i] = d_eff * fg2_m_e[p_i] + fg2m[idx]
-            fg2_a_e[p_i] = d_eff * fg2_a_e[p_i] + fg2a[idx]
-            fg3_m_e[p_i] = d_eff * fg3_m_e[p_i] + fg3m[idx]
-            fg3_a_e[p_i] = d_eff * fg3_a_e[p_i] + fg3a[idx]
-            ft_m_e[p_i] = d_eff * ft_m_e[p_i] + ftm[idx]
-            ft_a_e[p_i] = d_eff * ft_a_e[p_i] + fta[idx]
+            fg2_m_e[p_i] = d_fg2 * fg2_m_e[p_i] + fg2m[idx]
+            fg2_a_e[p_i] = d_fg2 * fg2_a_e[p_i] + fg2a[idx]
+            fg3_m_e[p_i] = d_fg3 * fg3_m_e[p_i] + fg3m[idx]
+            fg3_a_e[p_i] = d_fg3 * fg3_a_e[p_i] + fg3a[idx]
+            ft_m_e[p_i] = d_ft * ft_m_e[p_i] + ftm[idx]
+            ft_a_e[p_i] = d_ft * ft_a_e[p_i] + fta[idx]
 
             gk = (gids[idx], oi)
             if gk not in opp_g_tot:
@@ -843,6 +888,7 @@ def build_causal_nba_player_features(
         data[col] = S_mat[:, j]
     for s_i, sp in enumerate(NBA_PROPS):
         data[f"{sp}_rate_fast"] = P_rf[:, s_i]
+        data[f"{sp}_rate_opt"] = P_ro[:, s_i]
         data[f"{sp}_rate_slow"] = P_rs[:, s_i]
         data[f"{sp}_rate_career"] = P_rc[:, s_i]
         data[f"{sp}_raw_slow"] = P_raws[:, s_i]
@@ -1068,8 +1114,12 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
 
     if prop in ("points", "pra"):
         cols.extend([
+            pred_min * df[f"{prop}_rate_opt"].to_numpy(dtype=np.float64),
             pred_min * df["phys_pts_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["phys_pts_pm_opt"].to_numpy(dtype=np.float64),
             pred_min * df["phys_pts_pm_slow"].to_numpy(dtype=np.float64),
+            df["usg_pm_opt"].to_numpy(dtype=np.float64),
+            pred_min * df["fga_pm_opt"].to_numpy(dtype=np.float64),
             pred_min * df["fga_pm_slow"].to_numpy(dtype=np.float64),
             pred_min * df["fg3a_pm_slow"].to_numpy(dtype=np.float64),
             pred_min * df["fta_pm_slow"].to_numpy(dtype=np.float64),
@@ -1103,6 +1153,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             ])
     elif prop == "rebounds":
         cols.extend([
+            pred_min * df["rebounds_rate_opt"].to_numpy(dtype=np.float64),
             pred_min * df["oreb_pm_slow"].to_numpy(dtype=np.float64),
             pred_min * df["dreb_pm_slow"].to_numpy(dtype=np.float64),
             df["missing_same_pos_reb"].to_numpy(dtype=np.float64),
@@ -1118,6 +1169,8 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
         ])
     elif prop == "assists":
         cols.extend([
+            pred_min * df["assists_rate_opt"].to_numpy(dtype=np.float64),
+            df["assists_rate_opt"].to_numpy(dtype=np.float64),
             df["missing_same_pos_ast"].to_numpy(dtype=np.float64),
             pred_min * df["fga_pm_slow"].to_numpy(dtype=np.float64),
             df["opp_tov_def"].to_numpy(dtype=np.float64),
@@ -1132,9 +1185,12 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
         ])
     elif prop == "fg3m":
         cols.extend([
+            pred_min * df["fg3m_rate_opt"].to_numpy(dtype=np.float64),
             pred_min * df["phys_fg3m_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["phys_fg3m_pm_opt"].to_numpy(dtype=np.float64),
             pred_min * df["phys_fg3m_pm_slow"].to_numpy(dtype=np.float64),
             pred_min * df["fg3a_pm_fast"].to_numpy(dtype=np.float64),
+            pred_min * df["fg3a_pm_opt"].to_numpy(dtype=np.float64),
             pred_min * df["fg3a_pm_slow"].to_numpy(dtype=np.float64),
             df["fg3_pct_shrunk"].to_numpy(dtype=np.float64),
             df["missing_same_pos_fg3a"].to_numpy(dtype=np.float64),

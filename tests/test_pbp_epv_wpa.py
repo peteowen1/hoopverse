@@ -12,6 +12,8 @@ from hoop_py import (
     WNBA_CACHE_DIR,
     XPTS_GEO_FEATS,
     build_causal_hustle_ratings,
+    build_causal_matchup_tracking_ratings,
+    build_causal_nba_player_features,
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
     build_causal_team_xrapm_roster,
@@ -34,6 +36,7 @@ from hoop_py import (
     load_league_player_core,
     load_nba_hustle_cache,
     load_nba_injury_reports,
+    load_nba_matchups_cache,
     load_prepared_pbp,
     parse_pretipoff_injury_reports,
 )
@@ -166,3 +169,50 @@ def test_bio_aging_hustle_and_pretipoff_injury_strict_causality() -> None:
     assert len(pre60) >= 5000
     lead_sec = (pre60["tipoff_et"] - pre60["report_dt"]).dt.total_seconds()
     assert (lead_sec >= 3600.0 - 1e-6).all(), "Found post-cutoff injury report violating lead_minutes=60!"
+
+
+def test_v6_xpts_stints_luck_adj_xrapm_matchup_and_darko_hl_causality() -> None:
+    if not (NBA_CACHE_DIR / "nba_game_matchups_def_2018_2027.parquet").exists():
+        pytest.skip("local NBA v6 matchups cache absent")
+
+    pb, _, sc = load_league_cache("nba")
+    pb25 = pb[pb["season"].isin([2025, 2026])].copy()
+    sc25 = sc[sc["season"].isin([2025, 2026])].copy()
+
+    # 1. Second Spectrum Matchup Tracking strict < gdate causality + match rate
+    mo, md = load_nba_matchups_cache()
+    m1 = build_causal_matchup_tracking_ratings(pb25, mo, md, schedule=sc25, league="nba")
+    assert m1.attrs["def_match_rate"] >= 0.90
+    assert m1["matchup_def_dpts100"].std() > 0.3
+    md_mut = md.copy()
+    md_mut.loc[md_mut["season"] == 2026, "dfgm"] = 99.0
+    m2 = build_causal_matchup_tracking_ratings(pb25, mo, md_mut, schedule=sc25, league="nba")
+    m25 = m1["season"] == 2025
+    assert np.allclose(m1.loc[m25, "matchup_def_dpts100"].to_numpy(), m2.loc[m25, "matchup_def_dpts100"].to_numpy(), atol=1e-12)
+
+    # 2. WNBA xPts-blended stints calibration + luck-adjusted xRAPM strict < gdate causality
+    if (WNBA_CACHE_DIR / "play_by_play_2026.parquet").exists():
+        pb_w, _, sc_w = load_league_cache("wnba")
+        szns_w = [2024, 2025, 2026]
+        raw_w = load_league_pbp("wnba", seasons=szns_w, columns=STINT_PBP_COLS)
+        st_w, _ = extract_pbp_stints(raw_w, pb_w[pb_w["season"].isin(szns_w)], sc_w[sc_w["season"].isin(szns_w)], league="wnba")
+        assert {"home_xpts", "away_xpts"}.issubset(st_w.columns)
+        ratio = float(st_w["home_xpts"].mean() / max(1e-6, st_w["home_pts"].mean()))
+        assert 0.90 <= ratio <= 1.10, f"Unexpected WNBA home_xpts/home_pts ratio: {ratio}"
+        p_imp_w, _ = build_causal_player_impact_and_roster(pb_w[pb_w["season"].isin(szns_w)], sc_w[sc_w["season"].isin(szns_w)], league="wnba")
+        xr1 = build_causal_xrapm_ratings(st_w, pb_w[pb_w["season"].isin(szns_w)], player_impact=p_imp_w, schedule=sc_w[sc_w["season"].isin(szns_w)], league="wnba")
+        st_mut = st_w.copy()
+        st_mut.loc[st_mut["season"] == 2026, "home_xpts"] = 99.0
+        xr2 = build_causal_xrapm_ratings(st_mut, pb_w[pb_w["season"].isin(szns_w)], player_impact=p_imp_w, schedule=sc_w[sc_w["season"].isin(szns_w)], league="wnba")
+        w25 = xr1["season"] == 2025
+        assert np.allclose(xr1.loc[w25, "xrapm_net"].to_numpy(), xr2.loc[w25, "xrapm_net"].to_numpy(), atol=1e-12)
+
+    # 3. DARKO per-stat optimal half-life features strictly causal (< gdate)
+    f1 = build_causal_nba_player_features(pb25, schedule=sc25, league="nba")
+    for col in ("min_ewma_opt", "points_rate_opt", "assists_rate_opt", "phys_pts_pm_opt", "fg3a_pm_opt"):
+        assert col in f1.columns
+    pb_mut = pb25.copy()
+    pb_mut.loc[pb_mut["season"] == 2026, "points"] = 99.0
+    f2 = build_causal_nba_player_features(pb_mut, schedule=sc25, league="nba")
+    f25 = f1["season"] == 2025
+    assert np.allclose(f1.loc[f25, "points_rate_opt"].to_numpy(), f2.loc[f25, "points_rate_opt"].to_numpy(), atol=1e-12)
