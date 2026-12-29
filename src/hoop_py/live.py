@@ -70,6 +70,10 @@ NBA_FULL_TEAM_MAP: dict[str, str] = {
     "Washington Wizards": "WSH",
 }
 
+NBA_ABBR_TO_FULL_NAME: dict[str, str] = {
+    abbr: name for name, abbr in NBA_FULL_TEAM_MAP.items() if name != "LA Clippers"
+}
+
 
 def _norm_name(s: Any) -> str:
     return _norm_report_name(s)
@@ -494,7 +498,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
+            "model_version": "v8.1" if use_v7_stack else "v8.1_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -546,7 +550,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
+            "model_version": "v8.1" if use_v7_stack else "v8.1_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -790,6 +794,8 @@ def score_upcoming_nba_slate(
         meta = up_meta[str(r.game_id)]
         matches_out.append({
             **meta,
+            "home_team_name": NBA_ABBR_TO_FULL_NAME.get(meta["home_team"], meta["home_team"]),
+            "away_team_name": NBA_ABBR_TO_FULL_NAME.get(meta["away_team"], meta["away_team"]),
             "pred_margin": round(float(r.pred_margin), 2),
             "pred_margin_sd": round(float(r.pred_margin_sd), 2),
             "p_home_win": round(float(r.p_home_win), 4),
@@ -837,6 +843,8 @@ def score_upcoming_nba_slate(
         props_out.append({
             "game_id": gid_s,
             "game_date": up_meta[gid_s]["game_date"],
+            "game_date_time": up_meta[gid_s].get("game_date_time", ""),
+            "minutes_to_tipoff": up_meta[gid_s].get("minutes_to_tipoff"),
             "lineups_confirmed": up_meta[gid_s]["lineups_confirmed"],
             "team": ta,
             "opponent": str(r.opponent),
@@ -856,7 +864,7 @@ def score_upcoming_nba_slate(
 
     return {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": "v7.0" if use_v7_stack else "v7.0_fast",
+        "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
         "nba_injury_report_label": (live_lineups or {}).get("nba_pdf_label", ""),
         "nba_injury_report_url": (live_lineups or {}).get("nba_pdf_url", ""),
         "slate_date": str(first_up_date.date()),
@@ -885,7 +893,10 @@ def append_shadow_slate_log(slate: dict[str, Any], log_path: pathlib.Path) -> pa
             {
                 "game_id": m["game_id"],
                 "away_team": m["away_team"],
+                "away_team_name": m.get("away_team_name", NBA_ABBR_TO_FULL_NAME.get(m["away_team"], m["away_team"])),
                 "home_team": m["home_team"],
+                "home_team_name": m.get("home_team_name", NBA_ABBR_TO_FULL_NAME.get(m["home_team"], m["home_team"])),
+                "game_date_time": m.get("game_date_time", ""),
                 "minutes_to_tipoff": m.get("minutes_to_tipoff"),
                 "lineups_confirmed": m.get("lineups_confirmed", False),
                 "pred_margin": m["pred_margin"],
@@ -900,6 +911,8 @@ def append_shadow_slate_log(slate: dict[str, Any], log_path: pathlib.Path) -> pa
         "player_points": [
             {
                 "game_id": p["game_id"],
+                "game_date_time": p.get("game_date_time", ""),
+                "minutes_to_tipoff": p.get("minutes_to_tipoff"),
                 "team": p["team"],
                 "athlete_id": p["athlete_id"],
                 "player_name": p["player_name"],
