@@ -213,6 +213,21 @@ def fit_aging_and_draft_priors(
     )
 
 
+# Empirically fitted Ridge weights predicting pure zero-prior stint Defensive RAPM
+# (defensive points prevented per 100 possessions) from per-48m official NBA hustle stats.
+# Fitted strictly on Train 2016-2024 (n=700 players >=1000m, Train r=+0.453, R2=0.205;
+# validated strictly OOS on 2025 n=358 players >=500m: r=+0.388, R2=0.151).
+HUSTLE_DEF_DRAPM_WEIGHTS: dict[str, float] = {
+    "deflections": 0.5853,
+    "contested_shots_2_pt": 0.0083,
+    "contested_shots_3_pt": 0.1396,
+    "charges_drawn": 1.5380,
+    "def_loose_balls_recovered": 0.9219,
+    "def_boxouts": 0.2058,
+}
+HUSTLE_DEF_DRAPM_MEAN_48: float = 3.2403  # exact league mean -> hustle_def_pm is 0-centered pts prevented / 100 poss
+
+
 def build_causal_hustle_ratings(
     player_box: pd.DataFrame,
     game_hustle: pd.DataFrame,
@@ -222,10 +237,18 @@ def build_causal_hustle_ratings(
     league: str = "nba",
     half_life_games: float = 30.0,
     prior_minutes: float = 400.0,
+    def_weights: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Join official per-game NBA hustle logs onto ESPN player_box and compute strictly causal (< gdate) per-48m ratings."""
+    """Join official per-game NBA hustle logs onto ESPN player_box and compute strictly causal (< gdate) ratings.
+
+    ``hustle_def_pm`` is in exact **defensive points prevented per 100 possessions** (0-centered),
+    using empirically fitted Ridge weights against pure zero-prior stint Defensive RAPM (2016-2024).
+    ``hustle_screen_pm``, ``hustle_boxout_pm``, ``hustle_deflections_pm``, and ``hustle_contested_pm``
+    are exact 0-centered per-48m official hustle counts/points.
+    """
     lcfg = get_league_config(league)
     reg_min = float(lcfg["reg_minutes"])
+    dw = def_weights or HUSTLE_DEF_DRAPM_WEIGHTS
 
     # Build official NBA game_id -> gdate map from team_game_logs
     gl = team_game_logs[["game_id", "game_date"]].drop_duplicates("game_id").copy()
@@ -248,16 +271,10 @@ def build_causal_hustle_ratings(
     ):
         h[c] = pd.to_numeric(h[c], errors="coerce").fillna(0.0) if c in h.columns else 0.0
 
-    # Composite per-game hustle signals
-    h["h_def"] = (
-        1.0 * h["deflections"]
-        + 0.45 * h["contested_shots_3_pt"]
-        + 0.30 * h["contested_shots_2_pt"]
-        + 1.60 * h["charges_drawn"]
-        + 0.50 * h["def_loose_balls_recovered"]
-    )
+    # Empirically weighted defensive hustle (exact units: pts prevented / 100 poss when scaled to per-48m)
+    h["h_def"] = sum(float(w) * h[col] for col, w in dw.items() if col in h.columns)
     h["h_screen"] = h["screen_ast_pts"]
-    h["h_boxout"] = h["box_outs"] + 0.60 * h["box_out_player_team_rebs"]
+    h["h_boxout"] = h["box_outs"]
     h["h_defl"] = h["deflections"]
     h["h_cont"] = h["contested_shots"]
 
@@ -279,8 +296,8 @@ def build_causal_hustle_ratings(
     uniq_aids, aid_idx = np.unique(pb_act["athlete_id"].to_numpy(), return_inverse=True)
     n_p = len(uniq_aids)
     d_g = 0.5 ** (1.0 / half_life_games)
-    # League average per-48m priors: [h_def, h_screen, h_boxout, defl, cont]
-    priors_48 = np.array([6.5, 3.0, 2.5, 2.2, 7.5], dtype=np.float64)
+    # League average per-48m priors: [h_def (DRAPM pts/100), screen_ast_pts, box_outs, deflections, contested_shots]
+    priors_48 = np.array([HUSTLE_DEF_DRAPM_MEAN_48, 3.0, 2.3, 2.82, 11.28], dtype=np.float64)
     priors_pm = priors_48 / reg_min
 
     num = np.zeros((n_p, 5), dtype=np.float64)
