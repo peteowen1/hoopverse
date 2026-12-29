@@ -79,6 +79,8 @@ MIN_FEATS_CONFIRMED: tuple[str, ...] = (
     "days_rest_clip",
     "away_at_altitude",
     "is_playoffs",
+    "xrapm_net",
+    "pbp_epv_pm",
 )
 
 MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
@@ -109,6 +111,8 @@ MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
     "days_rest_clip",
     "away_at_altitude",
     "is_playoffs",
+    "xrapm_net",
+    "pbp_epv_pm",
 )
 
 # Backward-compatible export alias
@@ -264,7 +268,7 @@ def _fit_prop_head(
     sd_mult = float(np.sqrt(np.mean((resid / np.maximum(0.25, raw_sd)) ** 2)))
 
     nb_r: float | None = None
-    if dist_type == "nbinom":
+    if dist_type in ("nbinom", "nbinom_het"):
         # Fast MLE for NegBin dispersion r on integer counts y given mean base_pred
         y_int = np.round(np.maximum(0.0, y))
         m_clip = np.maximum(0.08, base_pred)
@@ -306,20 +310,33 @@ def predict_over_prob(
     *,
     dist: str = "normal",
     nb_r: float | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
 ) -> float:
-    """Return P(stat > line) clipped to [0.01, 0.99].
+    """Return P(stat > line) clipped to ``clip_bounds``.
 
-    Uses calibrated Negative Binomial when ``dist == "nbinom"`` and ``nb_r`` is provided
-    (optimal for discrete right-skewed counting props), else Normal CDF.
+    Supports:
+      - ``"nbinom_het"``: Player-specific heteroscedastic Negative Binomial where dispersion
+        ``r_i = clip(mu^2 / max(0.35, sd^2 - mu), 1.2, 80.0)`` adapts to star vs bench variance.
+      - ``"nbinom"``: Global-dispersion Negative Binomial using ``nb_r``.
+      - ``"normal"``: Heteroscedastic Normal CDF.
     """
+    lo_c, hi_c = clip_bounds
+    if dist == "nbinom_het":
+        m = max(0.05, float(pred_mu))
+        sd = max(0.4, float(pred_sd))
+        var_h = max(m + 0.35, sd * sd)
+        r = float(np.clip((m * m) / (var_h - m), 1.2, 80.0))
+        p_nb = r / (r + m)
+        k_int = float(np.floor(float(line)))
+        return float(np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c))
     if dist == "nbinom" and nb_r is not None and nb_r > 0.0:
         m = max(0.05, float(pred_mu))
         r = float(nb_r)
         p_nb = r / (r + m)
         k_int = float(np.floor(float(line)))
-        return float(np.clip(1.0 - nbinom.cdf(k_int, r, p_nb), 0.01, 0.99))
+        return float(np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c))
     sd = max(0.4, float(pred_sd))
-    return float(np.clip(1.0 - norm.cdf((float(line) - float(pred_mu)) / sd), 0.01, 0.99))
+    return float(np.clip(1.0 - norm.cdf((float(line) - float(pred_mu)) / sd), lo_c, hi_c))
 
 
 def predict_over_prob_vec(
@@ -329,16 +346,26 @@ def predict_over_prob_vec(
     *,
     dist: str = "normal",
     nb_r: float | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
 ) -> np.ndarray:
-    """Vectorized P(stat > line) clipped to [0.01, 0.99]."""
+    """Vectorized P(stat > line) clipped to ``clip_bounds``."""
+    lo_c, hi_c = clip_bounds
+    if dist == "nbinom_het":
+        m = np.maximum(0.05, pred_mu)
+        sd = np.maximum(0.4, pred_sd)
+        var_h = np.maximum(m + 0.35, sd * sd)
+        r = np.clip((m * m) / (var_h - m), 1.2, 80.0)
+        p_nb = r / (r + m)
+        k_int = np.floor(line)
+        return np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c)
     if dist == "nbinom" and nb_r is not None and nb_r > 0.0:
         m = np.maximum(0.05, pred_mu)
         r = float(nb_r)
         p_nb = r / (r + m)
         k_int = np.floor(line)
-        return np.clip(1.0 - nbinom.cdf(k_int, r, p_nb), 0.01, 0.99)
+        return np.clip(nbinom.sf(k_int, r, p_nb), lo_c, hi_c)
     sd = np.maximum(0.4, pred_sd)
-    return np.clip(1.0 - norm.cdf((line - pred_mu) / sd), 0.01, 0.99)
+    return np.clip(1.0 - norm.cdf((line - pred_mu) / sd), lo_c, hi_c)
 
 
 def build_causal_nba_player_features(
@@ -350,6 +377,9 @@ def build_causal_nba_player_features(
     league: str = "nba",
     team_ratings: pd.DataFrame | None = None,
     match_preds: pd.DataFrame | None = None,
+    player_xrapm: pd.DataFrame | None = None,
+    pbp_epv_ratings: pd.DataFrame | None = None,
+    team_xrapm: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Build strictly causal pre-tipoff NBA or WNBA player-game features (game_date < current_game_date)."""
     cfg = config or NBAPropConfig()
@@ -590,35 +620,38 @@ def build_causal_nba_player_features(
 
             away_alt = 1.0 if (is_home[idx] < 0.5 and oa_s in alt_teams) else 0.0
 
-            mf = (min_f_n[p_i] + kf * min_prior) / (min_f_d[p_i] + kf)
-            ms = (min_s_n[p_i] + ks * min_prior) / (min_s_d[p_i] + ks)
-            mc = (min_c_n[p_i] + 15.0 * min_prior) / (min_c_d[p_i] + 15.0)
+            # Hierarchical Empirical Bayes shrinkage (career -> prior, slow -> career, fast -> slow)
+            # Eliminates permanent downward shrinkage bias on 30+ min stars while smoothing rookies!
+            mc = (min_c_n[p_i] + 6.0 * min_prior) / (min_c_d[p_i] + 6.0)
+            ms = (min_s_n[p_i] + ks * mc) / (min_s_d[p_i] + ks)
+            mf = (min_f_n[p_i] + kf * ms) / (min_f_d[p_i] + kf)
             if min_s_d[p_i] > 1.5:
                 m_mean = min_s_n[p_i] / min_s_d[p_i]
                 msd = float(np.sqrt(max(4.0, (min_sq_s_n[p_i] / min_s_d[p_i]) - m_mean * m_mean)))
             else:
                 msd = 6.5
 
-            stf = (st_f_n[p_i] + 2.5 * 0.30) / (st_f_d[p_i] + 2.5)
-            sts = (st_s_n[p_i] + 6.0 * 0.30) / (st_s_d[p_i] + 6.0)
+            sts = (st_s_n[p_i] + 4.0 * 0.30) / (st_s_d[p_i] + 4.0)
+            stf = (st_f_n[p_i] + 2.5 * sts) / (st_f_d[p_i] + 2.5)
             lp = last_played_day[p_i]
             dsl = float(min(30, max(1, day_int - lp))) if lp >= 0 else 4.0
             ret_abs = 1.0 if (lp >= 0 and 10 <= (day_int - lp) <= 90) else 0.0
 
             wf, ws, wc = wmin_f[p_i], wmin_s[p_i], wmin_c[p_i]
-            fga_f = (vol_f[p_i, 0] + kf_m * 0.36) / (wf + kf_m)
-            fga_s = (vol_s[p_i, 0] + ks_m * 0.36) / (ws + ks_m)
-            fg2a_f = (vol_f[p_i, 1] + kf_m * 0.22) / (wf + kf_m)
-            fg2a_s = (vol_s[p_i, 1] + ks_m * 0.22) / (ws + ks_m)
-            fg3a_f = (vol_f[p_i, 2] + kf_m * 0.14) / (wf + kf_m)
-            fg3a_s = (vol_s[p_i, 2] + ks_m * 0.14) / (ws + ks_m)
-            fta_f = (vol_f[p_i, 3] + kf_m * 0.09) / (wf + kf_m)
-            fta_s = (vol_s[p_i, 3] + ks_m * 0.09) / (ws + ks_m)
-            oreb_s = (vol_s[p_i, 4] + ks_m * 0.045) / (ws + ks_m)
-            dreb_s = (vol_s[p_i, 5] + ks_m * 0.135) / (ws + ks_m)
-            usg_f = (vol_f[p_i, 6] + kf_m * 0.44) / (wf + kf_m)
-            usg_s = (vol_s[p_i, 6] + ks_m * 0.44) / (ws + ks_m)
-            foul_s = (vol_s[p_i, 7] + ks_m * 0.085) / (ws + ks_m)
+            kv_s = 120.0
+            fga_s = (vol_s[p_i, 0] + kv_s * 0.36) / (ws + kv_s)
+            fga_f = (vol_f[p_i, 0] + kf_m * fga_s) / (wf + kf_m)
+            fg2a_s = (vol_s[p_i, 1] + kv_s * 0.22) / (ws + kv_s)
+            fg2a_f = (vol_f[p_i, 1] + kf_m * fg2a_s) / (wf + kf_m)
+            fg3a_s = (vol_s[p_i, 2] + kv_s * 0.14) / (ws + kv_s)
+            fg3a_f = (vol_f[p_i, 2] + kf_m * fg3a_s) / (wf + kf_m)
+            fta_s = (vol_s[p_i, 3] + kv_s * 0.09) / (ws + kv_s)
+            fta_f = (vol_f[p_i, 3] + kf_m * fta_s) / (wf + kf_m)
+            oreb_s = (vol_s[p_i, 4] + kv_s * 0.045) / (ws + kv_s)
+            dreb_s = (vol_s[p_i, 5] + kv_s * 0.135) / (ws + kv_s)
+            usg_s = (vol_s[p_i, 6] + kv_s * 0.44) / (ws + kv_s)
+            usg_f = (vol_f[p_i, 6] + kf_m * usg_s) / (wf + kf_m)
+            foul_s = (vol_s[p_i, 7] + kv_s * 0.085) / (ws + kv_s)
 
             fg2_p = (fg2_m_e[p_i] + 50.0 * 0.545) / (fg2_a_e[p_i] + 50.0)
             fg3_p = (fg3_m_e[p_i] + 75.0 * 0.363) / (fg3_a_e[p_i] + 75.0)
@@ -653,11 +686,11 @@ def build_causal_nba_player_features(
                 ptot = pt_pts + po_pts
                 pm_s = pt_pts - po_pts
 
-            # Vectorized 5-prop rates for player p_i
-            rf_v = (stat_f[p_i] + kf_m * prop_priors_pm) / (wf + kf_m)
-            rs_v = (stat_s[p_i] + ks_m * prop_priors_pm) / (ws + ks_m)
-            rc_v = (stat_c[p_i] + kc_m * prop_priors_pm) / (wc + kc_m)
-            raw_s_v = (stat_raw_s[p_i] + ks * prop_priors_pm * min_prior) / (min_s_d[p_i] + ks)
+            # Vectorized 5-prop rates for player p_i (Hierarchical EB shrinkage: career -> prior, slow -> career, fast -> slow)
+            rc_v = (stat_c[p_i] + 180.0 * prop_priors_pm) / (wc + 180.0)
+            rs_v = (stat_s[p_i] + ks_m * rc_v) / (ws + ks_m)
+            rf_v = (stat_f[p_i] + kf_m * rs_v) / (wf + kf_m)
+            raw_s_v = (stat_raw_s[p_i] + 3.0 * rc_v * mc) / (min_s_d[p_i] + 3.0)
             if min_s_d[p_i] > 1.5:
                 rm_v = stat_raw_s[p_i] / min_s_d[p_i]
                 hsd_v = np.sqrt(np.maximum(0.5, (stat_raw_sq_s[p_i] / min_s_d[p_i]) - rm_v * rm_v))
@@ -818,6 +851,25 @@ def build_causal_nba_player_features(
     df_out["pl_x_blowout"] = df_out["starter_rate_fast"] * df_out["pred_abs_margin"]
     df_out["pl_x_playoffs"] = df_out["starter_rate_fast"] * df_out["is_playoffs"]
     df_out["pl_x_miss_sp_min"] = (1.0 - df_out["starter_rate_fast"]) * df_out["missing_same_pos_min"]
+
+    # Optional strictly causal PBP EPV & Bayesian xRAPM player + opponent defense features
+    if pbp_epv_ratings is not None and not pbp_epv_ratings.empty:
+        ecols = ["game_id", "athlete_id", "pbp_shoot_oe_pm", "pbp_create_pm", "pbp_play_pm", "pbp_reb_pm", "pbp_epv_pm"]
+        df_out = df_out.merge(pbp_epv_ratings[[c for c in ecols if c in pbp_epv_ratings.columns]], on=["game_id", "athlete_id"], how="left")
+    if player_xrapm is not None and not player_xrapm.empty:
+        xcols = ["game_id", "athlete_id", "xrapm_off", "xrapm_def", "xrapm_net"]
+        df_out = df_out.merge(player_xrapm[[c for c in xcols if c in player_xrapm.columns]], on=["game_id", "athlete_id"], how="left")
+    if team_xrapm is not None and not team_xrapm.empty and "active_xrapm_def" in team_xrapm.columns:
+        opp_xr = team_xrapm[["game_id", "team", "active_xrapm_def"]].rename(
+            columns={"team": "opponent", "active_xrapm_def": "opp_active_xrapm_def"}
+        )
+        df_out = df_out.merge(opp_xr, on=["game_id", "opponent"], how="left")
+
+    for c in (
+        "pbp_shoot_oe_pm", "pbp_create_pm", "pbp_play_pm", "pbp_reb_pm", "pbp_epv_pm",
+        "xrapm_off", "xrapm_def", "xrapm_net", "opp_active_xrapm_def",
+    ):
+        df_out[c] = df_out[c].fillna(0.0) if c in df_out.columns else 0.0
     return df_out
 
 
@@ -879,6 +931,10 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["opp_efg_def"].to_numpy(dtype=np.float64),
             df["opp_ftr_def"].to_numpy(dtype=np.float64),
             df["foul_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_shoot_oe_pm"].to_numpy(dtype=np.float64) / 48.0,
+            pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["xrapm_off"].to_numpy(dtype=np.float64),
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
         ])
         if prop == "pra":
             cols.extend([
@@ -886,6 +942,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
                 pred_min * df["dreb_pm_slow"].to_numpy(dtype=np.float64),
                 df["missing_same_pos_reb"].to_numpy(dtype=np.float64),
                 df["missing_same_pos_ast"].to_numpy(dtype=np.float64),
+                pred_min * df["pbp_epv_pm"].to_numpy(dtype=np.float64) / 48.0,
             ])
     elif prop == "rebounds":
         cols.extend([
@@ -895,6 +952,8 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["opp_efg_def"].to_numpy(dtype=np.float64),
             df["opp_orb_def"].to_numpy(dtype=np.float64),
             df["foul_pm_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_reb_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
         ])
     elif prop == "assists":
         cols.extend([
@@ -902,6 +961,9 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             pred_min * df["fga_pm_slow"].to_numpy(dtype=np.float64),
             df["opp_tov_def"].to_numpy(dtype=np.float64),
             df["team_ortg_slow"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_play_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["xrapm_off"].to_numpy(dtype=np.float64),
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
         ])
     elif prop == "fg3m":
         cols.extend([
@@ -912,6 +974,9 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["fg3_pct_shrunk"].to_numpy(dtype=np.float64),
             df["missing_same_pos_fg3a"].to_numpy(dtype=np.float64),
             df["opp_efg_def"].to_numpy(dtype=np.float64),
+            pred_min * df["pbp_shoot_oe_pm"].to_numpy(dtype=np.float64) / 48.0,
+            pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
+            df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
         ])
 
     return np.column_stack(cols)
@@ -921,6 +986,7 @@ def fit_nba_player_prop_models(
     feat_df: pd.DataFrame,
     *,
     train_max_season: int = 2025,
+    train_min_season: int | None = None,
     config: NBAPropConfig | None = None,
     mode: str = "confirmed",
     min_rotation_cut: float = 14.0,
@@ -929,11 +995,14 @@ def fit_nba_player_prop_models(
     if mode not in ("confirmed", "pre_lineup"):
         raise ValueError(f"mode must be 'confirmed' or 'pre_lineup', got {mode!r}")
     cfg = config or NBAPropConfig()
-    tr = feat_df[
+    msk = (
         (feat_df["season"] <= train_max_season)
         & (feat_df["n_prev_games"] >= 5)
         & (feat_df["min_ewma_slow"] >= min_rotation_cut)
-    ].copy()
+    )
+    if train_min_season is not None:
+        msk &= feat_df["season"] >= train_min_season
+    tr = feat_df[msk].copy()
 
     m_cols = MIN_FEATS_CONFIRMED if mode == "confirmed" else MIN_FEATS_PRE_LINEUP
     X_min = tr[list(m_cols)].to_numpy(dtype=np.float64)
@@ -965,7 +1034,7 @@ def fit_nba_player_prop_models(
             alpha=cfg.ridge_alpha,
             use_lgbm=cfg.use_lgbm,
             lgb_weight=cfg.lgb_weight,
-            dist_type="nbinom",
+            dist_type="nbinom_het",
         )
     return NBAPropModels(config=cfg, minutes_head=min_head, stat_heads=heads, mode=mode)
 
@@ -1061,7 +1130,11 @@ def evaluate_nba_player_props_oos(
             "delta_mae": round(mae_m - mae_b, 3),
             "rmse_model": round(rmse_m, 3),
             "resid_sd": round(head.resid_sd, 2),
-            "dist": f"nbinom(r={head.nb_r:.1f})" if head.dist_type == "nbinom" and head.nb_r else "het_norm",
+            "dist": (
+                f"nbinom_het(r0={head.nb_r:.1f})"
+                if head.dist_type == "nbinom_het" and head.nb_r
+                else (f"nbinom(r={head.nb_r:.1f})" if head.dist_type == "nbinom" and head.nb_r else "het_norm")
+            ),
             "ou_ll": round(ll_v2, 4),
             "ou_ll_homo": round(ll_ho, 4),
             "ou_brier": round(br_v2, 4),

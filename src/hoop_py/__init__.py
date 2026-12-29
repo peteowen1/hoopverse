@@ -72,6 +72,16 @@ from .player_props import (
     predict_over_prob,
     predict_over_prob_vec,
 )
+from .rapm import (
+    STINT_PBP_COLS,
+    XRAPMConfig,
+    build_causal_pbp_epv_player_ratings,
+    build_causal_team_xrapm_roster,
+    build_causal_xrapm_ratings,
+    compute_per_game_pbp_epv,
+    extract_pbp_stints,
+    load_or_extract_pbp_stints,
+)
 from .ratings import (
     TeamRatingConfig,
     build_causal_player_impact_and_roster,
@@ -113,6 +123,14 @@ __all__ = [
     "TeamRatingConfig",
     "build_causal_team_ratings",
     "build_causal_player_impact_and_roster",
+    "STINT_PBP_COLS",
+    "XRAPMConfig",
+    "extract_pbp_stints",
+    "load_or_extract_pbp_stints",
+    "compute_per_game_pbp_epv",
+    "build_causal_pbp_epv_player_ratings",
+    "build_causal_xrapm_ratings",
+    "build_causal_team_xrapm_roster",
     "NBA_PROPS",
     "MIN_FEATS",
     "MIN_FEATS_CONFIRMED",

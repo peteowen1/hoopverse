@@ -19,7 +19,7 @@ SDV_BASE = "https://github.com/sportsdataverse/sportsdataverse-data/releases/dow
 LEAGUE_SPECS: dict[str, dict[str, Any]] = {
     "nba": {
         "cache_dir": NBA_CACHE_DIR,
-        "default_seasons": (2023, 2024, 2025, 2026, 2027),
+        "default_seasons": tuple(range(2002, 2028)),
         "tables": (
             ("player_box", "espn_nba_player_boxscores", "player_box", "nba_player_box_all.parquet"),
             ("team_box", "espn_nba_team_boxscores", "team_box", "nba_team_box_all.parquet"),
@@ -29,7 +29,7 @@ LEAGUE_SPECS: dict[str, dict[str, Any]] = {
     },
     "wnba": {
         "cache_dir": WNBA_CACHE_DIR,
-        "default_seasons": (2022, 2023, 2024, 2025, 2026),
+        "default_seasons": tuple(range(2002, 2027)),
         "tables": (
             ("player_box", "espn_wnba_player_boxscores", "player_box", "wnba_player_box_all.parquet"),
             ("team_box", "espn_wnba_team_boxscores", "team_box", "wnba_team_box_all.parquet"),
@@ -120,7 +120,7 @@ def sync_league_data(
 
 
 def sync_nba_data(
-    seasons: Iterable[int] = (2023, 2024, 2025, 2026, 2027),
+    seasons: Iterable[int] = tuple(range(2002, 2028)),
     cache_dir: pathlib.Path = NBA_CACHE_DIR,
     *,
     include_pbp: bool = False,
@@ -135,7 +135,7 @@ def sync_nba_data(
 
 
 def sync_wnba_data(
-    seasons: Iterable[int] = (2022, 2023, 2024, 2025, 2026),
+    seasons: Iterable[int] = tuple(range(2002, 2027)),
     cache_dir: pathlib.Path = WNBA_CACHE_DIR,
     *,
     include_pbp: bool = True,

@@ -180,6 +180,13 @@ def test_over_prob_monotonicity_normal_and_nbinom() -> None:
         > predict_over_prob(2.5, 1.5, 2.5, dist="nbinom", nb_r=10.0)
         > predict_over_prob(2.5, 1.5, 4.5, dist="nbinom", nb_r=10.0)
     )
+    assert (
+        predict_over_prob(24.0, 7.2, 19.5, dist="nbinom_het")
+        > predict_over_prob(24.0, 7.2, 24.5, dist="nbinom_het")
+        > predict_over_prob(24.0, 7.2, 29.5, dist="nbinom_het")
+    )
+    # Longshot tail probability supports custom unclipped bounds (e.g. 40+ points)
+    assert predict_over_prob(15.0, 5.5, 39.5, dist="nbinom_het", clip_bounds=(1e-4, 1.0 - 1e-4)) < 0.01
     assert predict_spread_prob(5.0, 13.5, -2.5) > 0.5 > predict_spread_prob(5.0, 13.5, -8.5)
     assert predict_total_prob(226.0, 18.0, 220.5) > 0.5 > predict_total_prob(226.0, 18.0, 232.5)
 
@@ -191,12 +198,15 @@ def test_real_nba_e2e_oos_symmetry_parity_and_live() -> None:
         pytest.skip("local NBA cache absent")
 
     pb, tb, sc = load_nba_cache(NBA_CACHE_DIR)
+    pb = pb[pb["season"] >= 2016].copy()
+    tb = tb[tb["season"] >= 2016].copy()
+    sc = sc[sc["season"] >= 2016].copy()
     tr = build_causal_team_ratings(tb, schedule=sc)
     _, rost = build_causal_player_impact_and_roster(pb, schedule=sc)
     mdf = build_nba_match_features(tb, schedule=sc, team_ratings=tr, team_roster=rost)
 
     # Match model strict orientation symmetry on neutral equal-teams fixture
-    mm = fit_nba_match_model(mdf, train_max_season=2025)
+    mm = fit_nba_match_model(mdf, train_max_season=2025, train_min_season=2017)
     zero_row = mdf.iloc[[0]].copy()
     for c in mdf.columns:
         if pd.api.types.is_numeric_dtype(mdf[c]):

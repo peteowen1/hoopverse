@@ -274,13 +274,18 @@ def score_upcoming_nba_slate(
     mdf_up = mdf_all[mdf_all["game_id"].isin(up_gids_1)].copy()
 
     max_hist_szn = int(mdf_hist["season"].max())
-    mm = match_model if match_model is not None else fit_nba_match_model(mdf_hist, train_max_season=max_hist_szn)
+    min_fit_szn = max(2017, max_hist_szn - 9)
+    mm = (
+        match_model
+        if match_model is not None
+        else fit_nba_match_model(mdf_hist, train_max_season=max_hist_szn, train_min_season=min_fit_szn)
+    )
     mp_up_df = mm.predict_full(mdf_up)
     for c in mp_up_df.columns:
         mdf_up[c] = mp_up_df[c].to_numpy()
 
-    # Build OOF match predictions for history + live match predictions for upcoming (zero lookahead!)
-    mp_hist_oof = generate_oof_match_predictions(mdf_hist)
+    # Build OOF match predictions for modern history + live match predictions for upcoming (zero lookahead!)
+    mp_hist_oof = generate_oof_match_predictions(mdf_hist[mdf_hist["season"] >= min_fit_szn - 1])
     mp_combined = pd.concat(
         [
             mp_hist_oof,
@@ -306,7 +311,13 @@ def score_upcoming_nba_slate(
     pm = (
         prop_models
         if prop_models is not None
-        else fit_nba_player_prop_models(feat_hist, train_max_season=max_hist_szn, config=prop_config, mode=mode)
+        else fit_nba_player_prop_models(
+            feat_hist,
+            train_max_season=max_hist_szn,
+            train_min_season=min_fit_szn,
+            config=prop_config,
+            mode=mode,
+        )
     )
     pred_up = pm.predict_frame(feat_up)
     for c in pred_up.columns:

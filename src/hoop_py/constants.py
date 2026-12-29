@@ -14,10 +14,10 @@ NBA_30: frozenset[str] = frozenset({
     "OKC", "ORL", "PHI", "PHX", "POR", "SA", "SAC", "TOR", "UTAH", "WSH",
 })
 
-# Canonical active + expansion WNBA franchises (2022-2026; excludes All-Star / Team USA)
+# Canonical active + expansion + defunct historical WNBA franchises (2002-2026; excludes All-Star / Team USA)
 WNBA_TEAMS: frozenset[str] = frozenset({
-    "ATL", "CHI", "CON", "DAL", "GS", "IND", "LA", "LV", "MIN", "NY",
-    "PHX", "POR", "SEA", "TOR", "WSH",
+    "ATL", "CHA", "CHI", "CLE", "CON", "DAL", "GS", "HOU", "IND", "LA", "LV",
+    "MIN", "NY", "PHX", "POR", "SAC", "SEA", "TOR", "WSH",
 })
 
 TEAM_ALIASES: dict[str, str] = {
@@ -32,6 +32,7 @@ TEAM_ALIASES: dict[str, str] = {
     "UTA": "UTAH",
     "WAS": "WSH",
     "BRK": "BKN",
+    "NJ": "BKN",
     "NJN": "BKN",
     "CHO": "CHA",
     "CHH": "CHA",
@@ -39,12 +40,25 @@ TEAM_ALIASES: dict[str, str] = {
     "SEA": "SEA",
     "VAN": "MEM",
     "CONN": "CON",
+    "CT": "CON",
     "LAS": "LA",
+    "LOS": "LA",
     "LVA": "LV",
 }
 
 NBA_TEAM_ALIASES: dict[str, str] = {**TEAM_ALIASES, "SEA": "OKC"}
-WNBA_TEAM_ALIASES: dict[str, str] = {**TEAM_ALIASES, "SEA": "SEA", "CONN": "CON", "GSV": "GS"}
+WNBA_TEAM_ALIASES: dict[str, str] = {
+    **TEAM_ALIASES,
+    "SEA": "SEA",
+    "CONN": "CON",
+    "CT": "CON",
+    "GSV": "GS",
+    "LOS": "LA",
+    "TUL": "DAL",
+    "DET": "DAL",
+    "SA": "LV",
+    "SAS": "LV",
+}
 
 HIGH_ALTITUDE_TEAMS: frozenset[str] = frozenset({"DEN", "UTAH"})
 
@@ -355,7 +369,7 @@ def clean_player_box(
         pb = pb[pd.to_numeric(pb["season_type"], errors="coerce").isin([2, 3, 5])].copy()
     pb["game_id"] = pb["game_id"].astype(str)
     pb = pb[pb["athlete_id"].notna()].copy()
-    pb["athlete_id"] = pb["athlete_id"].astype(str)
+    pb["athlete_id"] = pb["athlete_id"].astype(str).str.replace(r"\.0$", "", regex=True)
     pb["team"] = pb["team_abbreviation"].map(lambda x: normalize_team_abbr(x, league=league))
     pb["opponent"] = pb["opponent_team_abbreviation"].map(lambda x: normalize_team_abbr(x, league=league))
     pb = pb[pb["team"].isin(valid_teams) & pb["opponent"].isin(valid_teams)].copy()

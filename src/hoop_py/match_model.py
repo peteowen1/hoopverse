@@ -59,6 +59,11 @@ NBA_MARGIN_FEATS: tuple[str, ...] = (
     "miss_star_diff",
     "miss_min_diff",
     "cont_diff",
+    "xrapm_net_diff",
+    "xrapm_off_diff",
+    "xrapm_def_diff",
+    "miss_xrapm_diff",
+    "miss_xrapm_star_diff",
 )
 
 NBA_TOTAL_FEATS: tuple[str, ...] = (
@@ -77,6 +82,7 @@ NBA_TOTAL_FEATS: tuple[str, ...] = (
     "venue_elev_km",
     "roster_imp_sum",
     "miss_imp_sum",
+    "xrapm_tot_net_sum",
 )
 
 NBA_MARGIN_SD_FEATS: tuple[str, ...] = (
@@ -162,6 +168,7 @@ def build_nba_match_features(
     league: str = "nba",
     team_ratings: pd.DataFrame | None = None,
     team_roster: pd.DataFrame | None = None,
+    team_xrapm: pd.DataFrame | None = None,
     rating_config: TeamRatingConfig | None = None,
 ) -> pd.DataFrame:
     """Construct strictly causal pre-game NBA or WNBA match features (< game_date)."""
@@ -344,6 +351,31 @@ def build_nba_match_features(
     m["roster_imp_sum"] = m["h_active_roster_impact"] + m["a_active_roster_impact"]
     m["miss_imp_sum"] = m["h_missing_team_impact"] + m["a_missing_team_impact"]
     m["rating_se_sum"] = m["h_rating_se_slow"] + m["a_rating_se_slow"]
+
+    # Optional strictly causal stint-level Bayesian xRAPM team roster differentials
+    xr_cols = (
+        "active_xrapm_off", "active_xrapm_def", "active_xrapm_net",
+        "missing_xrapm_net", "missing_xrapm_star",
+    )
+    if team_xrapm is not None and not team_xrapm.empty:
+        keep = ["game_id", "team"] + [c for c in xr_cols if c in team_xrapm.columns]
+        xr_h = team_xrapm[keep].rename(columns={c: f"h_{c}" for c in keep if c not in ("game_id", "team")})
+        xr_a = team_xrapm[keep].rename(columns={c: f"a_{c}" for c in keep if c not in ("game_id", "team")})
+        m = m.merge(xr_h, left_on=["game_id", "home_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+        m = m.merge(xr_a, left_on=["game_id", "away_team"], right_on=["game_id", "team"], how="left").drop(columns=["team"])
+    for c in xr_cols:
+        m[f"h_{c}"] = m[f"h_{c}"].fillna(0.0) if f"h_{c}" in m.columns else 0.0
+        m[f"a_{c}"] = m[f"a_{c}"].fillna(0.0) if f"a_{c}" in m.columns else 0.0
+
+    m["xrapm_net_diff"] = m["h_active_xrapm_net"] - m["a_active_xrapm_net"]
+    m["xrapm_off_diff"] = m["h_active_xrapm_off"] - m["a_active_xrapm_off"]
+    m["xrapm_def_diff"] = m["h_active_xrapm_def"] - m["a_active_xrapm_def"]
+    m["miss_xrapm_diff"] = m["a_missing_xrapm_net"] - m["h_missing_xrapm_net"]
+    m["miss_xrapm_star_diff"] = m["a_missing_xrapm_star"] - m["h_missing_xrapm_star"]
+    m["xrapm_tot_net_sum"] = (
+        (m["h_active_xrapm_off"] - m["a_active_xrapm_def"])
+        + (m["a_active_xrapm_off"] - m["h_active_xrapm_def"])
+    )
     return m
 
 
@@ -351,11 +383,16 @@ def fit_nba_match_model(
     mdf: pd.DataFrame,
     *,
     train_max_season: int = 2025,
+    train_min_season: int | None = None,
     alpha_margin: float = 60.0,
     alpha_total: float = 200.0,
+    tot_season_hl: float | None = 2.0,
 ) -> NBAMatchModel:
     """Fit antisymmetric NBA Margin + symmetric Total + Heteroscedastic SD models <= train_max_season."""
-    tr = mdf[mdf["season"] <= train_max_season].copy()
+    mask = mdf["season"] <= train_max_season
+    if train_min_season is not None:
+        mask &= mdf["season"] >= train_min_season
+    tr = mdf[mask].copy()
 
     # Antisymmetric Margin head (zero intercept -> neutral equal teams predict exact 0.0 margin)
     Xm = tr[list(NBA_MARGIN_FEATS)].to_numpy(dtype=np.float64)
@@ -369,14 +406,22 @@ def fit_nba_match_model(
     mgn_resid_sd = max(8.0, float(np.std(ym - pm_tr)))
 
     # Symmetric Total residual head anchored on exact causal physics expected total
+    # Applies smooth season recency weighting (tot_season_hl) so multi-decade archives track modern scoring levels!
     Xt = tr[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
     mu_t = np.nanmean(Xt, axis=0)
     sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
     Xt_s = np.nan_to_num((Xt - mu_t) / sd_t, nan=0.0)
     yt_resid = (tr["actual_total"] - tr["phys_total_slow"]).to_numpy(dtype=np.float64)
-    ym_t = float(np.mean(yt_resid))
-    wt = np.linalg.solve(Xt_s.T @ Xt_s + alpha_total * np.eye(len(NBA_TOTAL_FEATS)), Xt_s.T @ (yt_resid - ym_t))
-    tot_resid_sd = max(10.0, float(np.std(yt_resid - (ym_t + Xt_s @ wt))))
+    if tot_season_hl is not None and tot_season_hl > 0.0 and len(tr) > 0:
+        max_s = float(tr["season"].max())
+        wt_obs = 0.5 ** (np.maximum(0.0, max_s - tr["season"].to_numpy(dtype=np.float64)) / float(tot_season_hl))
+    else:
+        wt_obs = np.ones(len(tr), dtype=np.float64)
+    ym_t = float(np.average(yt_resid, weights=wt_obs))
+    sw_t = np.sqrt(wt_obs)
+    Xtw = Xt_s * sw_t[:, None]
+    wt = np.linalg.solve(Xtw.T @ Xtw + alpha_total * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
+    tot_resid_sd = max(10.0, float(np.sqrt(np.average((yt_resid - (ym_t + Xt_s @ wt)) ** 2, weights=wt_obs))))
 
     # Heteroscedastic Margin SD head (pace + epistemic rating SE + missing impact + playoffs)
     Xs = tr[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
