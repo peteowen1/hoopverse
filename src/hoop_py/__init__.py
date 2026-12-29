@@ -1,4 +1,11 @@
 """hoop_py: Strictly causal Men's NBA & Women's WNBA ratings, EPV, WPA, match & player-prop modeling."""
+from .bio_aging import (
+    AgingDraftModel,
+    attach_causal_bio_features,
+    build_causal_hustle_ratings,
+    build_player_bio_table,
+    fit_aging_and_draft_priors,
+)
 from .constants import (
     ARENA_REGISTRY,
     HIGH_ALTITUDE_TEAMS,
@@ -34,10 +41,19 @@ from .ingest import (
     get_league_cache_dir,
     load_league_cache,
     load_league_pbp,
+    load_league_player_core,
     load_nba_cache,
+    load_nba_hustle_cache,
+    load_nba_injury_reports,
     sync_league_data,
     sync_nba_data,
     sync_wnba_data,
+)
+from .injuries import (
+    DEFAULT_STATUS_PLAY_PROB,
+    build_pretipoff_team_roster_strength,
+    calibrate_injury_status_probs,
+    parse_pretipoff_injury_reports,
 )
 from .live import fetch_espn_nba_injuries, get_upcoming_nba_games, score_upcoming_nba_slate
 from .match_model import (
@@ -119,7 +135,19 @@ __all__ = [
     "load_league_cache",
     "load_nba_cache",
     "load_league_pbp",
+    "load_league_player_core",
+    "load_nba_hustle_cache",
+    "load_nba_injury_reports",
     "cache_health_summary",
+    "AgingDraftModel",
+    "build_player_bio_table",
+    "attach_causal_bio_features",
+    "fit_aging_and_draft_priors",
+    "build_causal_hustle_ratings",
+    "DEFAULT_STATUS_PLAY_PROB",
+    "parse_pretipoff_injury_reports",
+    "calibrate_injury_status_probs",
+    "build_pretipoff_team_roster_strength",
     "TeamRatingConfig",
     "build_causal_team_ratings",
     "build_causal_player_impact_and_roster",

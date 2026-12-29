@@ -81,6 +81,10 @@ MIN_FEATS_CONFIRMED: tuple[str, ...] = (
     "is_playoffs",
     "xrapm_net",
     "pbp_epv_pm",
+    "age_at_game",
+    "min_share_active",
+    "cons_min_anchor",
+    "usg_share_active",
 )
 
 MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
@@ -113,6 +117,10 @@ MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
     "is_playoffs",
     "xrapm_net",
     "pbp_epv_pm",
+    "age_at_game",
+    "min_share_active",
+    "cons_min_anchor",
+    "usg_share_active",
 )
 
 # Backward-compatible export alias
@@ -380,6 +388,9 @@ def build_causal_nba_player_features(
     player_xrapm: pd.DataFrame | None = None,
     pbp_epv_ratings: pd.DataFrame | None = None,
     team_xrapm: pd.DataFrame | None = None,
+    bio_df: pd.DataFrame | None = None,
+    hustle_df: pd.DataFrame | None = None,
+    pretip_injuries: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Build strictly causal pre-tipoff NBA or WNBA player-game features (game_date < current_game_date)."""
     cfg = config or NBAPropConfig()
@@ -870,6 +881,144 @@ def build_causal_nba_player_features(
         "xrapm_off", "xrapm_def", "xrapm_net", "opp_active_xrapm_def",
     ):
         df_out[c] = df_out[c].fillna(0.0) if c in df_out.columns else 0.0
+
+    # Optional strictly causal Bio (age_at_game, height_in) & Hustle (boxout, opp_hustle_def)
+    if bio_df is not None and not bio_df.empty:
+        from .bio_aging import attach_causal_bio_features
+        df_out = attach_causal_bio_features(df_out, bio_df, league=league)
+    else:
+        df_out["age_at_game"] = 25.5
+        df_out["height_in"] = 79.0 if str(league).lower() == "nba" else 72.0
+
+    rot_cut = float(lcfg["min_rotation_cut"])
+    reg_min = float(lcfg["reg_minutes"])
+    max_pred_m = float(lcfg["max_pred_min"])
+
+    if hustle_df is not None and not hustle_df.empty:
+        hcols = [c for c in ("game_id", "athlete_id", "hustle_def_pm", "hustle_screen_pm", "hustle_boxout_pm") if c in hustle_df.columns]
+        df_out = df_out.merge(hustle_df[hcols], on=["game_id", "athlete_id"], how="left")
+        for c in ("hustle_def_pm", "hustle_screen_pm", "hustle_boxout_pm"):
+            df_out[c] = df_out[c].fillna(0.0) if c in df_out.columns else 0.0
+        rot_m_h = df_out["min_ewma_slow"] >= rot_cut
+        tm_hdef = (
+            df_out[rot_m_h]
+            .groupby(["game_id", "team"])["hustle_def_pm"]
+            .mean()
+            .reset_index()
+            .rename(columns={"team": "opponent", "hustle_def_pm": "opp_hustle_def"})
+        )
+        df_out = df_out.merge(tm_hdef, on=["game_id", "opponent"], how="left")
+        df_out["opp_hustle_def"] = df_out["opp_hustle_def"].fillna(0.0)
+    else:
+        df_out["hustle_def_pm"] = 0.0
+        df_out["hustle_screen_pm"] = 0.0
+        df_out["hustle_boxout_pm"] = 0.0
+        df_out["opp_hustle_def"] = 0.0
+
+    # Conservation-of-Possessions Team Shares (strictly rotation-only >= rot_cut -> zero garbage-time bench-count leak!
+    # When pretip_injuries is supplied, denominator uses 100% honest < gdate recent roster weighted by pre-tipoff p_play!)
+    mf_v = df_out["min_ewma_fast"].to_numpy(dtype=np.float64)
+    usg_v = df_out["usg_pm_slow"].to_numpy(dtype=np.float64)
+    pts_v = df_out["phys_pts_pm_slow"].to_numpy(dtype=np.float64)
+    ast_v = df_out["assists_rate_slow"].to_numpy(dtype=np.float64)
+    reb_v = df_out["rebounds_rate_slow"].to_numpy(dtype=np.float64)
+    f3_v = df_out["fg3a_pm_slow"].to_numpy(dtype=np.float64)
+
+    if pretip_injuries is not None and not pretip_injuries.empty:
+        from .injuries import _norm_report_name
+        inj_days = pretip_injuries["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+        inj_map = {
+            (int(d), str(t), str(p)): float(pp)
+            for d, t, p, pp in zip(inj_days, pretip_injuries["team_abbr"], pretip_injuries["pname_norm"], pretip_injuries["p_play"])
+        }
+        df_out = df_out.sort_values(["gdate", "game_id", "athlete_id"]).reset_index(drop=True)
+        mf_v = df_out["min_ewma_fast"].to_numpy(dtype=np.float64)
+        ms_v = df_out["min_ewma_slow"].to_numpy(dtype=np.float64)
+        usg_v = df_out["usg_pm_slow"].to_numpy(dtype=np.float64)
+        pts_v = df_out["phys_pts_pm_slow"].to_numpy(dtype=np.float64)
+        ast_v = df_out["assists_rate_slow"].to_numpy(dtype=np.float64)
+        reb_v = df_out["rebounds_rate_slow"].to_numpy(dtype=np.float64)
+        f3_v = df_out["fg3a_pm_slow"].to_numpy(dtype=np.float64)
+        gdays_o = df_out["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+        gids_o = df_out["game_id"].to_numpy()
+        tms_o = df_out["team"].to_numpy()
+        aids_o = df_out["athlete_id"].to_numpy()
+        pns_o = df_out["player_name"].map(_norm_report_name).to_numpy()
+
+        tm_hist_r: dict[str, list[set[str]]] = defaultdict(list)
+        last_st: dict[str, tuple[str, str, float, float, float, float, float, float, float]] = {}
+        den_mat = np.zeros((len(df_out), 6), dtype=np.float64)
+        chg_o = np.flatnonzero(np.concatenate(([True], gdays_o[1:] != gdays_o[:-1], [True])))
+        for bi in range(len(chg_o) - 1):
+            lo, hi = int(chg_o[bi]), int(chg_o[bi + 1])
+            day_i = int(gdays_o[lo])
+            gt_den: dict[tuple[str, str], np.ndarray] = {}
+            for idx in range(lo, hi):
+                gt = (gids_o[idx], tms_o[idx])
+                if gt not in gt_den:
+                    tm = tms_o[idx]
+                    pool: set[str] = set()
+                    for rs in tm_hist_r[tm][-6:]:
+                        pool |= rs
+                    sums = np.zeros(6, dtype=np.float64)
+                    for pid in pool:
+                        st = last_st.get(pid)
+                        if st is None or st[0] != tm or st[3] < max(10.0, rot_cut - 2.0):
+                            continue
+                        pp = inj_map.get((day_i, tm, st[1]), 0.97)
+                        wm = pp * st[2]
+                        sums[0] += wm
+                        sums[1] += wm * st[4]
+                        sums[2] += wm * st[5]
+                        sums[3] += wm * st[6]
+                        sums[4] += wm * st[7]
+                        sums[5] += wm * st[8]
+                    gt_den[gt] = np.maximum(np.array([60.0, 20.0, 20.0, 4.0, 8.0, 4.0]), sums)
+                den_mat[idx] = gt_den[gt]
+            act_tm: dict[str, set[str]] = defaultdict(set)
+            for idx in range(lo, hi):
+                pid = aids_o[idx]
+                act_tm[tms_o[idx]].add(pid)
+                last_st[pid] = (tms_o[idx], pns_o[idx], mf_v[idx], ms_v[idx], usg_v[idx], pts_v[idx], ast_v[idx], reb_v[idx], f3_v[idx])
+            for tm, s in act_tm.items():
+                tm_hist_r[tm].append(s)
+
+        min_sh = np.clip(mf_v / den_mat[:, 0], 0.02, 0.25)
+        usg_sh = np.clip((mf_v * usg_v) / den_mat[:, 1], 0.0, 0.65)
+        pts_sh = np.clip((mf_v * pts_v) / den_mat[:, 2], 0.0, 0.65)
+        ast_sh = np.clip((mf_v * ast_v) / den_mat[:, 3], 0.0, 0.65)
+        reb_sh = np.clip((mf_v * reb_v) / den_mat[:, 4], 0.0, 0.65)
+        fg3a_sh = np.clip((mf_v * f3_v) / den_mat[:, 5], 0.0, 0.65)
+    else:
+        rot_m = (df_out["min_ewma_slow"].to_numpy(dtype=np.float64) >= rot_cut).astype(np.float64)
+        tmp_df = pd.DataFrame({
+            "g": df_out["game_id"].to_numpy(),
+            "t": df_out["team"].to_numpy(),
+            "m": rot_m * mf_v,
+            "u": rot_m * mf_v * usg_v,
+            "p": rot_m * mf_v * pts_v,
+            "a": rot_m * mf_v * ast_v,
+            "r": rot_m * mf_v * reb_v,
+            "f": rot_m * mf_v * f3_v,
+        })
+        gs = tmp_df.groupby(["g", "t"])
+        min_sh = np.clip(mf_v / np.maximum(60.0, gs["m"].transform("sum").to_numpy()), 0.02, 0.25)
+        usg_sh = np.clip((mf_v * usg_v) / np.maximum(20.0, gs["u"].transform("sum").to_numpy()), 0.0, 0.65)
+        pts_sh = np.clip((mf_v * pts_v) / np.maximum(20.0, gs["p"].transform("sum").to_numpy()), 0.0, 0.65)
+        ast_sh = np.clip((mf_v * ast_v) / np.maximum(4.0, gs["a"].transform("sum").to_numpy()), 0.0, 0.65)
+        reb_sh = np.clip((mf_v * reb_v) / np.maximum(8.0, gs["r"].transform("sum").to_numpy()), 0.0, 0.65)
+        fg3a_sh = np.clip((mf_v * f3_v) / np.maximum(4.0, gs["f"].transform("sum").to_numpy()), 0.0, 0.65)
+
+    df_out["min_share_active"] = min_sh
+    df_out["usg_share_active"] = usg_sh
+    df_out["pts_share_active"] = pts_sh
+    df_out["ast_share_active"] = ast_sh
+    df_out["reb_share_active"] = reb_sh
+    df_out["fg3a_share_active"] = fg3a_sh
+    df_out["cons_min_anchor"] = np.clip(5.0 * reg_min * min_sh, 4.0, max_pred_m)
+    df_out["cons_pts_anchor"] = pts_sh * df_out["pred_team_pts"].to_numpy(dtype=np.float64)
+    df_out["cons_ast_anchor"] = ast_sh * (df_out["pred_team_pts"].to_numpy(dtype=np.float64) * 0.23)
+    df_out["cons_reb_anchor"] = reb_sh * float(lcfg["opp_tot_priors"][1])
     return df_out
 
 
@@ -935,6 +1084,11 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
             df["xrapm_off"].to_numpy(dtype=np.float64),
             df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+            df["usg_share_active"].to_numpy(dtype=np.float64),
+            df["pts_share_active"].to_numpy(dtype=np.float64),
+            df["cons_pts_anchor"].to_numpy(dtype=np.float64),
+            df["age_at_game"].to_numpy(dtype=np.float64),
+            df["opp_hustle_def"].to_numpy(dtype=np.float64),
         ])
         if prop == "pra":
             cols.extend([
@@ -943,6 +1097,9 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
                 df["missing_same_pos_reb"].to_numpy(dtype=np.float64),
                 df["missing_same_pos_ast"].to_numpy(dtype=np.float64),
                 pred_min * df["pbp_epv_pm"].to_numpy(dtype=np.float64) / 48.0,
+                df["reb_share_active"].to_numpy(dtype=np.float64),
+                df["ast_share_active"].to_numpy(dtype=np.float64),
+                df["hustle_boxout_pm"].to_numpy(dtype=np.float64),
             ])
     elif prop == "rebounds":
         cols.extend([
@@ -954,6 +1111,10 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["foul_pm_slow"].to_numpy(dtype=np.float64),
             pred_min * df["pbp_reb_pm"].to_numpy(dtype=np.float64) / 48.0,
             df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+            df["reb_share_active"].to_numpy(dtype=np.float64),
+            df["cons_reb_anchor"].to_numpy(dtype=np.float64),
+            df["height_in"].to_numpy(dtype=np.float64),
+            df["hustle_boxout_pm"].to_numpy(dtype=np.float64),
         ])
     elif prop == "assists":
         cols.extend([
@@ -964,6 +1125,10 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             pred_min * df["pbp_play_pm"].to_numpy(dtype=np.float64) / 48.0,
             df["xrapm_off"].to_numpy(dtype=np.float64),
             df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+            df["ast_share_active"].to_numpy(dtype=np.float64),
+            df["cons_ast_anchor"].to_numpy(dtype=np.float64),
+            df["usg_share_active"].to_numpy(dtype=np.float64),
+            df["opp_hustle_def"].to_numpy(dtype=np.float64),
         ])
     elif prop == "fg3m":
         cols.extend([
@@ -977,6 +1142,9 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             pred_min * df["pbp_shoot_oe_pm"].to_numpy(dtype=np.float64) / 48.0,
             pred_min * df["pbp_create_pm"].to_numpy(dtype=np.float64) / 48.0,
             df["opp_active_xrapm_def"].to_numpy(dtype=np.float64),
+            df["fg3a_share_active"].to_numpy(dtype=np.float64),
+            df["usg_share_active"].to_numpy(dtype=np.float64),
+            df["opp_hustle_def"].to_numpy(dtype=np.float64),
         ])
 
     return np.column_stack(cols)
