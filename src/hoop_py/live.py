@@ -494,7 +494,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v7.0" if use_v7_stack else "v7.0_fast",
+            "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -546,7 +546,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v7.0" if use_v7_stack else "v7.0_fast",
+            "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,

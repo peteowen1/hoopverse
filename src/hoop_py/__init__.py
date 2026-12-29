@@ -35,6 +35,17 @@ from .epv import (
     fit_epv_model,
     fit_shot_dual_track_model,
 )
+from .evaluation import (
+    binary_logloss,
+    calibration_diagnostics,
+    crps_nbinom_fixed,
+    crps_nbinom_het,
+    crps_normal,
+    crps_normal_gamma,
+    dual_market_residual_xray,
+    fit_oos_logit_blend,
+    paired_bootstrap_diff,
+)
 from .ingest import (
     NBA_CACHE_DIR,
     WNBA_CACHE_DIR,
@@ -121,6 +132,12 @@ from .ratings import (
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
     fit_empirical_game_margin_spm,
+)
+from .skill_models import (
+    estimate_eb_k_prior,
+    fit_joint_shooter_passer_shot_quality,
+    fit_spacing_gravity_and_deterrence,
+    fit_xshot_eb_finishing_ratings,
 )
 from .wpa import (
     DualTrackWPModel,
@@ -235,4 +252,17 @@ __all__ = [
     "parse_official_nba_injury_pdf_text",
     "get_upcoming_nba_games",
     "score_upcoming_nba_slate",
+    "binary_logloss",
+    "paired_bootstrap_diff",
+    "fit_oos_logit_blend",
+    "dual_market_residual_xray",
+    "calibration_diagnostics",
+    "crps_normal",
+    "crps_nbinom_het",
+    "crps_nbinom_fixed",
+    "crps_normal_gamma",
+    "estimate_eb_k_prior",
+    "fit_xshot_eb_finishing_ratings",
+    "fit_joint_shooter_passer_shot_quality",
+    "fit_spacing_gravity_and_deterrence",
 ]
