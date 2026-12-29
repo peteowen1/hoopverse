@@ -197,6 +197,34 @@ def load_league_pbp(
     return pd.concat(frames, ignore_index=True)
 
 
+def load_league_player_core(
+    league: str = "nba",
+    cache_dir: pathlib.Path | None = None,
+) -> pd.DataFrame:
+    """Load merged local player bio/age/draft parquet (``{league}_player_core_all.parquet``)."""
+    lg = str(league).strip().lower()
+    cdir = cache_dir or get_league_cache_dir(lg)
+    p = cdir / f"{lg}_player_core_all.parquet"
+    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
+
+
+def load_nba_hustle_cache(
+    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load local official NBA per-game hustle logs and team game-log date bridge."""
+    hp = cache_dir / "nba_game_hustle_all.parquet"
+    gp = cache_dir / "nba_team_game_logs_all.parquet"
+    h = pd.read_parquet(hp) if hp.exists() else pd.DataFrame()
+    g = pd.read_parquet(gp) if gp.exists() else pd.DataFrame()
+    return h, g
+
+
+def load_nba_injury_reports(cache_dir: pathlib.Path = NBA_CACHE_DIR) -> pd.DataFrame:
+    """Load local official hourly timestamped NBA injury reports (2019-2027)."""
+    p = cache_dir / "nba_injury_report_all.parquet"
+    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
+
+
 def cache_health_summary(league: str = "nba", cache_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """Return freshness & coverage diagnostics for the local NBA or WNBA parquet cache."""
     lg = str(league).strip().lower()

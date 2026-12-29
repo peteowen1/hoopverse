@@ -7,27 +7,35 @@ import pytest
 
 from hoop_py import (
     EPV_GEO_FEATS,
+    NBA_CACHE_DIR,
     STINT_PBP_COLS,
     WNBA_CACHE_DIR,
     XPTS_GEO_FEATS,
+    build_causal_hustle_ratings,
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
     build_causal_team_xrapm_roster,
     build_causal_xrapm_ratings,
     build_nba_match_features,
+    build_player_bio_table,
     compute_player_epv_ledger,
     compute_player_wpa_ledger,
     evaluate_dual_track_wp_oos,
     evaluate_epv_oos,
     evaluate_shot_dual_track_oos,
     extract_pbp_stints,
+    fit_aging_and_draft_priors,
     fit_dual_track_wp_model,
     fit_epv_model,
     fit_shot_dual_track_model,
     generate_oof_match_predictions,
     load_league_cache,
     load_league_pbp,
+    load_league_player_core,
+    load_nba_hustle_cache,
+    load_nba_injury_reports,
     load_prepared_pbp,
+    parse_pretipoff_injury_reports,
 )
 
 
@@ -125,3 +133,36 @@ def test_wnba_stint_reconstruction_and_strict_xrapm_causality() -> None:
     xr_rost = build_causal_team_xrapm_roster(pb_s, xr1, schedule=sc_s, league="wnba")
     assert len(xr_rost) >= 1000
     assert xr_rost["active_xrapm_net"].std() > 0.5
+
+
+def test_bio_aging_hustle_and_pretipoff_injury_strict_causality() -> None:
+    if not (NBA_CACHE_DIR / "nba_player_core_all.parquet").exists():
+        pytest.skip("local NBA v5 bio/hustle/injury cache absent")
+
+    # 1. DARKO Aging & Draft Priors strictly <= 2025
+    pb, _, sc = load_league_cache("nba")
+    core = load_league_player_core("nba")
+    bio = build_player_bio_table(core, league="nba")
+    ag = fit_aging_and_draft_priors(pb[pb["season"] >= 2015], bio, schedule=sc, league="nba", train_max_season=2025)
+    assert 24.5 <= ag.peak_age <= 29.0
+    assert ag.expected_annual_delta(20.0) > 0.0 > ag.expected_annual_delta(35.0)
+    assert ag.rookie_prior(1.0) > ag.rookie_prior(30.0) > ag.rookie_prior(65.0)
+
+    # 2. Causal per-game hustle ratings (< gdate strict invariance)
+    gh, gl = load_nba_hustle_cache()
+    pb25 = pb[pb["season"].isin([2025, 2026])].copy()
+    sc25 = sc[sc["season"].isin([2025, 2026])].copy()
+    h1 = build_causal_hustle_ratings(pb25, gh, gl, schedule=sc25, league="nba")
+    assert h1.attrs["match_rate"] >= 0.75
+    gh_mut = gh.copy()
+    gh_mut.loc[gh_mut["season"] == 2026, "deflections"] = 99.0
+    h2 = build_causal_hustle_ratings(pb25, gh_mut, gl, schedule=sc25, league="nba")
+    m25 = h1["season"] == 2025
+    assert np.allclose(h1.loc[m25, "hustle_def_pm"].to_numpy(), h2.loc[m25, "hustle_def_pm"].to_numpy(), atol=1e-12)
+
+    # 3. Official NBA Injury Report strict pre-tipoff timestamp enforcement (report_dt <= tipoff_et - 60m)
+    inj_raw = load_nba_injury_reports()
+    pre60 = parse_pretipoff_injury_reports(inj_raw[inj_raw["season"] == 2025], lead_minutes=60, league="nba")
+    assert len(pre60) >= 5000
+    lead_sec = (pre60["tipoff_et"] - pre60["report_dt"]).dt.total_seconds()
+    assert (lead_sec >= 3600.0 - 1e-6).all(), "Found post-cutoff injury report violating lead_minutes=60!"
