@@ -249,14 +249,18 @@ def test_real_nba_e2e_oos_symmetry_parity_and_live() -> None:
     assert np.allclose(p1["pred_minutes"].to_numpy(), p2["pred_minutes"].to_numpy(), atol=1e-12)
     assert np.allclose(p1["pred_points"].to_numpy(), p2["pred_points"].to_numpy(), atol=1e-12)
 
-    # Live upcoming slate scorer offline test
+    # Live upcoming slate scorer offline test (verifies mode="confirmed" safely routes unconfirmed
+    # games to pre_lineup so healthy starters are NEVER scored with is_starter=0!)
     if not sc.empty:
         slate = score_upcoming_nba_slate(
-            pb, tb, sc, horizon_days=2, mode="pre_lineup", prop_config=fast_cfg, match_model=mm, prop_models=models_t24
+            pb, tb, sc, horizon_days=2, mode="confirmed", prop_config=fast_cfg, match_model=mm, prop_models=models_t24
         )
         assert slate["oos_proven"] is False
         assert slate["n_matches"] >= 1
         assert slate["n_players"] >= 10
+        assert all(p["prop_model_mode"] == "pre_lineup" for p in slate["player_props"] if not p["lineups_confirmed"])
+        top_min = max(p["pred_minutes"] for p in slate["player_props"])
+        assert top_min >= 30.0, f"Expected top healthy starter >= 30 min, got {top_min}"
 
 
 def test_official_nba_injury_pdf_parser_and_shadow_log(tmp_path) -> None:
