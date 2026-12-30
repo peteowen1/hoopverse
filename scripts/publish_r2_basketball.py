@@ -256,7 +256,7 @@ def _build_upcoming_parquets(slate_path: pathlib.Path) -> tuple[pd.DataFrame, pd
 
 def _upload_r2(local_path: pathlib.Path, key: str) -> None:
     import shutil
-    npx = shutil.which("npx") or "npx"
+    npx = shutil.which("npx.cmd") or shutil.which("npx") or r"C:\Program Files\nodejs\npx.cmd"
     cmd = [
         npx, "--yes", "wrangler", "r2", "object", "put",
         f"{R2_BUCKET}/{key}",
@@ -268,7 +268,7 @@ def _upload_r2(local_path: pathlib.Path, key: str) -> None:
     res = subprocess.run(cmd, capture_output=True, text=True, shell=False, cwd=r"C:\dev\inthegame-blog")
     if res.returncode != 0:
         raise RuntimeError(f"R2 upload failed for {key}:\n{res.stdout}\n{res.stderr}")
-    print(f"  [R2 OK] {R2_BUCKET}/{key} ({local_path.stat().st_size:,} bytes)")
+    print(f"  [R2 OK] {R2_BUCKET}/{key} ({local_path.stat().st_size:,} bytes)", flush=True)
 
 
 def main() -> None:

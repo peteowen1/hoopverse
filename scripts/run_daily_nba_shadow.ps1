@@ -1,7 +1,9 @@
-# Daily automated T-30m / T-18m NBA v9.0 slate, shadow CLV & live R2 refresh runner
+# Daily automated T-30m / T-18m NBA v9.1 slate, shadow CLV & live R2 refresh runner
 # Scheduled via Windows Task Scheduler (`hoopverse-nba-shadow-t30`) at 10:25, 10:42, 13:25, 13:42 AEDT
-# (right inside the NBA T-30m / T-18m confirmed starting-5 + official.nba.com referee window).
-$ErrorActionPreference = "Stop"
+# (right inside the NBA T-30m / T-18m official daily lineups + official.nba.com referee window).
+# Note: keep ErrorActionPreference = Continue so PowerShell 5.1 never terminates on native stderr warnings;
+# check $LASTEXITCODE explicitly after each Python invocation.
+$ErrorActionPreference = "Continue"
 
 $repoDir = "C:\dev\hoopverse"
 $logDir = "C:\dev\local_odds_cache\nba\logs"
@@ -10,16 +12,20 @@ $stamp = Get-Date -Format "yyyy-MM-dd_HHmm"
 $logFile = Join-Path $logDir "shadow_$stamp.log"
 
 $env:PYTHONPATH = "$repoDir\src"
+$env:PYTHONUNBUFFERED = "1"
+if ($env:PATH -notlike "*C:\Program Files\nodejs*") {
+    $env:PATH = "C:\Program Files\nodejs;$env:PATH"
+}
 $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $pythonExe) { $pythonExe = "C:\Python313\python.exe" }
 
-& $pythonExe "$repoDir\scripts\export_upcoming_nba.py" --sync --mode confirmed 2>&1 | Tee-Object -FilePath $logFile
+& $pythonExe "$repoDir\scripts\export_upcoming_nba.py" --sync --mode confirmed *>&1 | Tee-Object -FilePath $logFile
 $ec = $LASTEXITCODE
+
 if ($ec -eq 0) {
-    try {
-        & $pythonExe "$repoDir\scripts\publish_r2_basketball.py" --upcoming-only --refresh-futures 2>&1 | Tee-Object -FilePath $logFile -Append
-    } catch {
-        Write-Warning "R2 upcoming basketball publish failed: $_"
-    }
+    "=== R2 PUBLISH START $(Get-Date -Format 's') ===" | Out-File -FilePath $logFile -Append -Encoding utf8
+    & $pythonExe "$repoDir\scripts\publish_r2_basketball.py" --upcoming-only --refresh-futures *>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
+    $r2ec = $LASTEXITCODE
+    "=== R2 PUBLISH EXIT=$r2ec $(Get-Date -Format 's') ===" | Out-File -FilePath $logFile -Append -Encoding utf8
 }
 exit $ec

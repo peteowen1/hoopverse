@@ -8,6 +8,7 @@ all boxscore-scratch lookahead when evaluating pre-tipoff Match & Betfair market
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from typing import Any
 
@@ -27,12 +28,14 @@ DEFAULT_STATUS_PLAY_PROB: dict[str, float] = {
 
 
 def _norm_report_name(s: Any) -> str:
-    """Convert official NBA report 'Last, First' or 'First Last' into canonical 'first last'."""
+    """Convert official NBA report 'Last, First' or 'First Last' into canonical ASCII 'first last'."""
     raw = str(s or "").strip()
     if "," in raw:
         parts = [p.strip() for p in raw.split(",", 1)]
         raw = f"{parts[1]} {parts[0]}"
-    txt = re.sub(r"[^a-z0-9 ]+", "", raw.lower()).strip()
+    raw = raw.replace("đ", "d").replace("Đ", "D").replace("ł", "l").replace("Ł", "L").replace("ø", "o").replace("Ø", "O")
+    ascii_raw = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    txt = re.sub(r"[^a-z0-9 ]+", "", ascii_raw.lower()).strip()
     txt = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", txt).strip()
     return re.sub(r"\s+", " ", txt)
 

@@ -521,3 +521,54 @@ def test_v9_copula_simulator_synergy_referees_and_cache_safety(tmp_path) -> None
     sync_league_data("nba", seasons=[2027], cache_dir=tmp_path, force=False, refresh_latest=False)
     merged_tb = pd.read_parquet(tmp_path / "nba_team_box_all.parquet")
     assert sorted(merged_tb["season"].unique().tolist()) == [2025, 2026, 2027]
+
+    # 7. Official NBA daily lineups parser: strictly Confirmed starters + Inactive scratches (never Expected!)
+    from hoop_py import parse_official_nba_daily_lineups
+    sample_payload = {
+        "games": [
+            {
+                "homeTeam": {
+                    "teamAbbreviation": "BOS",
+                    "players": [
+                        {"playerName": f"Home St{i}", "lineupStatus": "Confirmed", "rosterStatus": "Active", "position": p}
+                        for i, p in enumerate(["PG", "SG", "SF", "PF", "C"])
+                    ] + [{"playerName": "Home Hurt", "lineupStatus": "Confirmed", "rosterStatus": "Inactive", "position": ""}],
+                },
+                "awayTeam": {
+                    "teamAbbreviation": "GSW",
+                    "players": [
+                        {"playerName": f"Away St{i}", "lineupStatus": "Confirmed", "rosterStatus": "Active", "position": p}
+                        for i, p in enumerate(["PG", "SG", "SF", "PF", "C"])
+                    ],
+                },
+            },
+            {
+                "homeTeam": {
+                    "teamAbbreviation": "NYK",
+                    "players": [
+                        {"playerName": f"Exp St{i}", "lineupStatus": "Expected", "rosterStatus": "Active", "position": p}
+                        for i, p in enumerate(["PG", "SG", "SF", "PF", "C"])
+                    ],
+                },
+                "awayTeam": {
+                    "teamAbbreviation": "LAL",
+                    "players": [
+                        {"playerName": f"Exp Aw{i}", "lineupStatus": "Expected", "rosterStatus": "Active", "position": p}
+                        for i, p in enumerate(["PG", "SG", "SF", "PF", "C"])
+                    ],
+                },
+            },
+        ]
+    }
+    parsed_lu = parse_official_nba_daily_lineups(sample_payload)
+    assert parsed_lu[("BOS", "GS")]["lineups_confirmed"] is True
+    assert len(parsed_lu[("BOS", "GS")]["home_starters"]) == 5
+    assert "home hurt" in parsed_lu[("BOS", "GS")]["home_inactive"]
+    assert parsed_lu[("NY", "LAL")]["lineups_confirmed"] is False
+    assert len(parsed_lu[("NY", "LAL")]["home_starters"]) == 0
+    # Verify NFKD diacritic folding matches official NBA Unicode names to ASCII ESPN names
+    from hoop_py.injuries import _norm_report_name
+    assert _norm_report_name("Dončić, Luka") == "luka doncic"
+    assert _norm_report_name("Nikola Jokić") == "nikola jokic"
+    assert _norm_report_name("Dennis Schröder") == "dennis schroder"
+    assert _norm_report_name("Moussa Diabaté") == "moussa diabate"
