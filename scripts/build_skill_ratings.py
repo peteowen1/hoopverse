@@ -89,12 +89,11 @@ def run_league(league: str, seasons: list[int], train_max: int = 2025) -> None:
     stint_szns = list(range(2015, 2028)) if league == "nba" else list(range(2017, 2027))
     stints_all, _ = load_or_extract_pbp_stints(league, seasons=stint_szns)
     stints = stints_all[stints_all["season"].isin(seasons)].copy()
-    lam = 2500.0 if league == "nba" else 1200.0
     grav_tr = fit_spacing_gravity_and_deterrence(
-        stints, shots_df=shots, xpts_geo=xpts_geo, max_season=train_max, lam_off=lam, lam_def=lam, league=league,
+        stints, shots_df=shots, xpts_geo=xpts_geo, max_season=train_max, league=league,
     )
     grav_te = fit_spacing_gravity_and_deterrence(
-        stints, shots_df=shots, xpts_geo=xpts_geo, min_season=train_max + 1, lam_off=lam, lam_def=lam, league=league,
+        stints, shots_df=shots, xpts_geo=xpts_geo, min_season=train_max + 1, league=league,
     )
     j_gr = grav_tr.merge(grav_te[["athlete_id", "poss_off_raw", "gravity_xpts_off", "deterrence_xpts_def"]], on="athlete_id", how="inner", suffixes=("_tr", "_te"))
     r_go = _weighted_corr(j_gr["gravity_xpts_off_tr"].to_numpy(float), j_gr["gravity_xpts_off_te"].to_numpy(float), j_gr["poss_off_raw_te"].to_numpy(float))
@@ -104,7 +103,7 @@ def run_league(league: str, seasons: list[int], train_max: int = 2025) -> None:
     # Fit full current leaderboards (through max(seasons))
     xshot_full, eb_full = fit_xshot_eb_finishing_ratings(shots, xpts_geo)
     pass_full = fit_joint_shooter_passer_shot_quality(shots, xpts_geo)
-    grav_full = fit_spacing_gravity_and_deterrence(stints, shots_df=shots, xpts_geo=xpts_geo, lam_off=lam, lam_def=lam, league=league)
+    grav_full = fit_spacing_gravity_and_deterrence(stints, shots_df=shots, xpts_geo=xpts_geo, league=league)
 
     board = (
         grav_full

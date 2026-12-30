@@ -605,3 +605,22 @@ def test_v9_copula_simulator_synergy_referees_and_cache_safety(tmp_path) -> None
     assert sd_map["P0"] > sd_map["P1"] + 3.0
     pa = fit_joint_shooter_passer_shot_quality(sh_df, sh_df["xpts"].to_numpy(), lam_passer=None)
     assert not pa.empty and "passer_eb_k" in pa.columns
+
+    # 9. v9.2 invariants: 2D per-trial net_sim in Play-In/Playoffs, AR(1) career persistence, empirical xReb
+    from hoop_py.bio_aging import AgingDraftModel
+    from hoop_py.referees_coaches import EMPIRICAL_XREB_WEIGHTS
+    from hoop_py.simulator import _sim_bo7_series, _sim_single_game
+    net_2d = np.zeros((200, 2), dtype=np.float64)
+    net_2d[:100, 0] = 25.0   # Team 0 dominates first 100 trials
+    net_2d[100:, 1] = 25.0   # Team 1 dominates last 100 trials
+    hi_2d = np.zeros(200, dtype=np.int32)
+    lo_2d = np.ones(200, dtype=np.int32)
+    w_s = _sim_single_game(hi_2d, lo_2d, net_2d, np.array([100.0, 100.0]), np.random.default_rng(3), hca=0.0, margin_sd=10.0)
+    w_b = _sim_bo7_series(hi_2d, lo_2d, net_2d, np.array([100.0, 100.0]), np.random.default_rng(4), hca_playoffs=0.0, margin_sd=10.0)
+    assert (w_s[:100] == 0).mean() > 0.85 and (w_s[100:] == 1).mean() > 0.85
+    assert (w_b[:100] == 0).mean() > 0.95 and (w_b[100:] == 1).mean() > 0.95
+    ag = AgingDraftModel("nba", 26.5, 0.0, 1.0, 1.2, 0.8, -0.7, 65.0, ar1_rho=0.831)
+    y1, y2, y3 = ag.project_3yr_xrapm(6.0, 26.5)
+    assert abs(float(y1) - round(6.0 * 0.831, 2)) < 0.02
+    assert float(y3) < float(y2) < float(y1) < 6.0
+    assert EMPIRICAL_XREB_WEIGHTS == (1.0, 0.2181, 0.2582)

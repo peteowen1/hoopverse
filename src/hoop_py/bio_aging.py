@@ -38,6 +38,7 @@ class AgingDraftModel:
     draft_int: float     # rookie prior intercept (log1p(pick))
     draft_slope: float   # rookie prior slope wrt log1p(pick)
     undrafted_pick: float
+    ar1_rho: float = 0.831  # empirical AR(1) year-over-year persistence (annual_reversion = 1 - ar1_rho)
 
     def expected_annual_delta(self, age: np.ndarray | float) -> np.ndarray | float:
         """Expected 1-season change in per-reg-game impact at ``age`` (pts/reg-game)."""
@@ -62,14 +63,15 @@ class AgingDraftModel:
         current_xrapm: np.ndarray | float,
         age: np.ndarray | float,
         *,
-        annual_reversion: float = 0.08,
+        annual_reversion: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Project 1-, 2-, and 3-year forward xRAPM using delta-method aging + slight mean reversion."""
+        """Project 1-, 2-, and 3-year forward xRAPM using delta-method aging + empirical AR(1) persistence."""
         cur = np.asarray(current_xrapm, dtype=np.float64)
         a = np.asarray(age, dtype=np.float64)
-        y1 = cur * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a), dtype=np.float64)
-        y2 = y1 * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a + 1.0), dtype=np.float64)
-        y3 = y2 * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a + 2.0), dtype=np.float64)
+        rho = float(np.clip(self.ar1_rho if annual_reversion is None else (1.0 - annual_reversion), 0.50, 0.98))
+        y1 = cur * rho + np.asarray(self.expected_annual_delta(a), dtype=np.float64)
+        y2 = y1 * rho + np.asarray(self.expected_annual_delta(a + 1.0), dtype=np.float64)
+        y3 = y2 * rho + np.asarray(self.expected_annual_delta(a + 2.0), dtype=np.float64)
         return np.round(y1, 2), np.round(y2, 2), np.round(y3, 2)
 
 
@@ -204,6 +206,22 @@ def fit_aging_and_draft_priors(
     else:
         peak, y_slope, o_slope = 26.2, 1.2, 1.5
 
+    # Fit empirical AR(1) year-over-year persistence rho net of aging delta strictly <= train_max_season
+    ar1_rho = 0.831 if str(league).lower() == "nba" else 0.853
+    if len(consec) >= 200:
+        a_c = np.clip(consec["age"].to_numpy(float), 19.0, 40.0)
+        exp_d = np.where(
+            a_c < peak,
+            y_slope * (peak - a_c) / max(1.0, peak - 19.0),
+            -o_slope * (a_c - peak) / max(1.0, 38.0 - peak),
+        )
+        y_adj = consec["imp"].to_numpy(float) - exp_d
+        x_prev = consec["prev_imp"].to_numpy(float)
+        w_c = consec["w"].to_numpy(float)
+        den_ar = float(np.sum(w_c * x_prev * x_prev))
+        if den_ar > 1e-6:
+            ar1_rho = float(np.clip(np.sum(w_c * x_prev * y_adj) / den_ar, 0.55, 0.96))
+
     # Rookie / first-season prior vs log1p(draft_pick) (centered around 0.0)
     first_szn = ps.groupby("athlete_id", as_index=False).first()
     first_szn = first_szn[first_szn["age"] <= 24.5]
@@ -227,6 +245,7 @@ def fit_aging_and_draft_priors(
         draft_int=round(d_int, 3),
         draft_slope=round(d_slope, 3),
         undrafted_pick=undrafted,
+        ar1_rho=round(ar1_rho, 4),
     )
 
 

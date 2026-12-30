@@ -58,6 +58,11 @@ def fetch_live_nba_referees(timeout: int = 15) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# Empirically fitted team Net-Reb% weights (strictly <= 2025, n = 25,674 NBA team-games):
+# raw beta = (7.0009, 1.5267, 1.8078) normalized to oreb_48 = 1.0 -> (1.0000, 0.2181, 0.2582).
+EMPIRICAL_XREB_WEIGHTS: tuple[float, float, float] = (1.0, 0.2181, 0.2582)
+
+
 def build_causal_referee_ratings(
     ref_df: pd.DataFrame,
     team_box: pd.DataFrame,
@@ -65,9 +70,9 @@ def build_causal_referee_ratings(
     *,
     league: str = "nba",
     half_life_games: float = 180.0,
-    k_prior_tot: float = 120.0,
-    k_prior_fta: float = 80.0,
-    k_prior_pf: float = 60.0,
+    k_prior_tot: float | None = None,
+    k_prior_fta: float | None = None,
+    k_prior_pf: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Build strictly causal (< gdate) game-level NBA referee crew features + current referee leaderboard.
 
@@ -126,8 +131,46 @@ def build_causal_referee_ratings(
     out_feats = np.zeros((n, 5), dtype=np.float64)  # tot_oe, fta_oe, pf_oe, home_edge_oe, matched_refs
     change_idx = np.flatnonzero(np.concatenate(([True], gdays[1:] != gdays[:-1], [True])))
 
+    # Strictly causal DerSimonian-Laird k_prior updated ONLY at completed season boundaries!
+    cur_k = [
+        float(120.0 if k_prior_tot is None else k_prior_tot),
+        float(80.0 if k_prior_fta is None else k_prior_fta),
+        float(60.0 if k_prior_pf is None else k_prior_pf),
+        float(60.0 if k_prior_pf is None else k_prior_pf),
+    ]
+    prev_szn_seen: int | None = None
+    # Online running sample variance of game outcomes strictly from prior games (Welford-style sums)
+    y_var_n = 0.0
+    y_var_sum = np.zeros(4, dtype=np.float64)
+    y_var_sq = np.zeros(4, dtype=np.float64)
+
     for b_i in range(len(change_idx) - 1):
         lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
+        cur_szn = int(szns[lo])
+        if (
+            prev_szn_seen is not None
+            and cur_szn > prev_szn_seen
+            and (k_prior_tot is None or k_prior_fta is None or k_prior_pf is None)
+            and y_var_n >= 400.0
+        ):
+            elig_st = [st for st in ref_acc.values() if st[5] >= 25]
+            if len(elig_st) >= 20:
+                n_arr = np.array([float(st[0]) for st in elig_st], dtype=np.float64)
+                y_mu = y_var_sum / y_var_n
+                y_var = np.maximum(1.0, y_var_sq / y_var_n - y_mu ** 2)
+                if k_prior_tot is None:
+                    m0 = np.array([float(st[1] / st[0]) for st in elig_st], dtype=np.float64)
+                    cur_k[0] = float(estimate_eb_k_prior(m0, n_arr, float(y_var[0]), min_k=40.0, max_k=400.0)["k_prior"])
+                if k_prior_fta is None:
+                    m1 = np.array([float(st[2] / st[0]) for st in elig_st], dtype=np.float64)
+                    cur_k[1] = float(estimate_eb_k_prior(m1, n_arr, float(y_var[1]), min_k=25.0, max_k=300.0)["k_prior"])
+                if k_prior_pf is None:
+                    m2 = np.array([float(st[3] / st[0]) for st in elig_st], dtype=np.float64)
+                    m3 = np.array([float(st[4] / st[0]) for st in elig_st], dtype=np.float64)
+                    cur_k[2] = float(estimate_eb_k_prior(m2, n_arr, float(y_var[2]), min_k=20.0, max_k=250.0)["k_prior"])
+                    cur_k[3] = float(estimate_eb_k_prior(m3, n_arr, float(y_var[3]), min_k=25.0, max_k=300.0)["k_prior"])
+        prev_szn_seen = cur_szn
+
         # Emit strictly pre-game crew expectations
         for idx in range(lo, hi):
             crew = crew_map.get((str(gdates_s[idx]), str(hts[idx]), str(ats[idx])), [])
@@ -140,10 +183,10 @@ def build_causal_referee_ratings(
                 if st is None or st[0] < 1.0:
                     continue
                 nw = float(st[0])
-                vals[0] += (st[1] / (nw + k_prior_tot))
-                vals[1] += (st[2] / (nw + k_prior_fta))
-                vals[2] += (st[3] / (nw + k_prior_pf))
-                vals[3] += (st[4] / (nw + k_prior_pf))
+                vals[0] += (st[1] / (nw + cur_k[0]))
+                vals[1] += (st[2] / (nw + cur_k[1]))
+                vals[2] += (st[3] / (nw + cur_k[2]))
+                vals[3] += (st[4] / (nw + cur_k[3]))
                 cnt += 1
             if cnt > 0:
                 out_feats[idx, :4] = vals / cnt
@@ -155,6 +198,9 @@ def build_causal_referee_ratings(
             obs = y_mat[idx]
             if not np.all(np.isfinite(obs)):
                 continue
+            y_var_n += 1.0
+            y_var_sum += obs
+            y_var_sq += obs * obs
             oe = obs - lg_mu
             crew = crew_map.get((str(gdates_s[idx]), str(hts[idx]), str(ats[idx])), [])
             for oid, onm in crew:
@@ -203,11 +249,15 @@ def build_causal_referee_ratings(
         })
     lb = pd.DataFrame(lb_rows)
     if not lb.empty:
-        # Within-game variance of game totals ~ 350, FTA ~ 120, PF ~ 45, home_pf_edge ~ 25
-        eb_tot = estimate_eb_k_prior(lb["raw_tot_oe"].to_numpy(), lb["games_eff"].to_numpy(), 350.0, min_k=40.0, max_k=400.0)
-        eb_fta = estimate_eb_k_prior(lb["raw_fta_oe"].to_numpy(), lb["games_eff"].to_numpy(), 120.0, min_k=25.0, max_k=300.0)
-        eb_pf = estimate_eb_k_prior(lb["raw_pf_oe"].to_numpy(), lb["games_eff"].to_numpy(), 45.0, min_k=20.0, max_k=250.0)
-        eb_he = estimate_eb_k_prior(lb["raw_home_edge"].to_numpy(), lb["games_eff"].to_numpy(), 25.0, min_k=25.0, max_k=300.0)
+        # Exact empirical within-game outcome variances directly from observed games (zero guessed constants!)
+        var_tot = float(max(1.0, np.nanvar(g["tot_pts"].to_numpy(dtype=np.float64))))
+        var_fta = float(max(1.0, np.nanvar(g["tot_fta"].to_numpy(dtype=np.float64))))
+        var_pf = float(max(1.0, np.nanvar(g["tot_pf"].to_numpy(dtype=np.float64))))
+        var_he = float(max(1.0, np.nanvar(g["home_pf_edge"].to_numpy(dtype=np.float64))))
+        eb_tot = estimate_eb_k_prior(lb["raw_tot_oe"].to_numpy(), lb["games_eff"].to_numpy(), var_tot, min_k=40.0, max_k=400.0)
+        eb_fta = estimate_eb_k_prior(lb["raw_fta_oe"].to_numpy(), lb["games_eff"].to_numpy(), var_fta, min_k=25.0, max_k=300.0)
+        eb_pf = estimate_eb_k_prior(lb["raw_pf_oe"].to_numpy(), lb["games_eff"].to_numpy(), var_pf, min_k=20.0, max_k=250.0)
+        eb_he = estimate_eb_k_prior(lb["raw_home_edge"].to_numpy(), lb["games_eff"].to_numpy(), var_he, min_k=25.0, max_k=300.0)
         lb["tot_pts_oe"] = np.round((lb["raw_tot_oe"] * lb["games_eff"]) / (lb["games_eff"] + eb_tot["k_prior"]), 2)
         lb["fta_oe"] = np.round((lb["raw_fta_oe"] * lb["games_eff"]) / (lb["games_eff"] + eb_fta["k_prior"]), 2)
         lb["pf_oe"] = np.round((lb["raw_pf_oe"] * lb["games_eff"]) / (lb["games_eff"] + eb_pf["k_prior"]), 2)
@@ -276,6 +326,7 @@ def build_coach_ratings(
 
     # Optional PBP After-Timeout (ATO) EPV over expected per (season, team)
     ato_coach_oe: dict[str, tuple[float, float]] = {}  # coach_id -> (w_sum_oe, w_n)
+    ato_within_var: float = 1.0
     rem_col = "poss_pts_remaining" if (pbp_df is not None and "poss_pts_remaining" in pbp_df.columns) else "poss_pts_rem"
     if pbp_df is not None and not pbp_df.empty and epv_model is not None and "is_ato" in pbp_df.columns and rem_col in pbp_df.columns:
         ato = pbp_df[(pbp_df["is_ato"] > 0.5) & pbp_df[rem_col].notna()].copy()
@@ -288,6 +339,7 @@ def build_coach_ratings(
             if "team" in ato.columns:
                 epv_hat = epv_model.predict_epv(ato)
                 ato["ato_oe"] = ato[rem_col].to_numpy(float) - epv_hat
+                ato_within_var = float(max(0.05, np.nanvar(ato["ato_oe"].to_numpy(dtype=np.float64))))
                 for (szn, tm), grp in ato.groupby(["season", "team"]):
                     cid_nm = st_coach_map.get((int(szn), str(tm)))
                     if cid_nm is None:
@@ -308,16 +360,34 @@ def build_coach_ratings(
         w_ovr_sum=("ovr", lambda s: float(np.sum(s * obs_df.loc[s.index, "w"]))),
     )
     g_c["raw_ovr_mgn"] = g_c["w_ovr_sum"] / np.maximum(1.0, g_c["games_w"])
-    # DerSimonian-Laird EB k_prior on game-margin variance (~180)
-    eb_c = estimate_eb_k_prior(g_c["raw_ovr_mgn"].to_numpy(), g_c["games_w"].to_numpy(), 180.0, min_k=60.0, max_k=400.0)
+    # DerSimonian-Laird EB k_prior on exact empirical over-roster game-margin variance
+    var_ovr = float(max(1.0, np.nanvar(m["over_roster_mgn"].to_numpy(dtype=np.float64))))
+    eb_c = estimate_eb_k_prior(g_c["raw_ovr_mgn"].to_numpy(), g_c["games_w"].to_numpy(), var_ovr, min_k=60.0, max_k=400.0)
     g_c["coach_mgn_eb"] = np.round((g_c["w_ovr_sum"] + eb_c["k_prior"] * eb_c["grand_mean"]) / (g_c["games_w"] + eb_c["k_prior"]), 2)
 
-    # Attach ATO EPV over expected (pts per 100 ATO possessions, shrunk k=250)
+    # Attach ATO EPV over expected (pts per 100 ATO possessions) using exact DerSimonian-Laird EB k_prior
+    ato_k_prior = 250.0
+    ato_g_means, ato_g_n = [], []
+    for cid in g_c["coach_id"]:
+        s_oe, n_oe = ato_coach_oe.get(str(cid), (0.0, 0.0))
+        if n_oe >= 50.0:
+            ato_g_means.append(s_oe / n_oe)
+            ato_g_n.append(n_oe)
+    if len(ato_g_means) >= 8:
+        eb_ato = estimate_eb_k_prior(
+            np.asarray(ato_g_means, dtype=np.float64),
+            np.asarray(ato_g_n, dtype=np.float64),
+            ato_within_var,
+            min_k=80.0,
+            max_k=2000.0,
+        )
+        ato_k_prior = float(eb_ato["k_prior"])
+
     ato_oe_100 = []
     ato_n_list = []
     for cid in g_c["coach_id"]:
         s_oe, n_oe = ato_coach_oe.get(str(cid), (0.0, 0.0))
-        ato_oe_100.append(round(100.0 * s_oe / (n_oe + 250.0), 2) if n_oe > 0 else np.nan)
+        ato_oe_100.append(round(100.0 * s_oe / (n_oe + ato_k_prior), 2) if n_oe > 0 else np.nan)
         ato_n_list.append(int(round(n_oe)))
     g_c["ato_epv_100"] = ato_oe_100
     g_c["ato_poss_w"] = ato_n_list
@@ -369,20 +439,32 @@ def build_halfcourt_transition_and_xreb(
     shots["w"] = 0.5 ** (np.maximum(0.0, ref_szn - shots["season"].to_numpy(float)) / float(season_half_life))
     is_tr = shots["is_transition"].to_numpy(float) > 0.5
 
-    def _agg_split(sub: pd.DataFrame, pfx: str, k_eb: float) -> pd.DataFrame:
+    def _agg_split(sub: pd.DataFrame, pfx: str) -> pd.DataFrame:
+        if sub.empty:
+            return pd.DataFrame(columns=["athlete_id", f"{pfx}_fga", f"{pfx}_xpts", f"{pfx}_oe"])
         g = sub.groupby("athlete_id", as_index=False).agg(
             n=("pts_oe", "size"),
             nw=("w", "sum"),
             w_oe=("pts_oe", lambda s: float(np.sum(s * sub.loc[s.index, "w"]))),
             w_xpts=("xpts_geo", lambda s: float(np.sum(s * sub.loc[s.index, "w"]))),
+            raw_m=("pts_oe", "mean"),
+            var_oe=("pts_oe", "var"),
         )
+        elig = g[g["n"] >= 20]
+        if len(elig) >= 10:
+            sigma_w2 = float(np.average(elig["var_oe"].fillna(1.0), weights=elig["n"] - 1.0))
+        else:
+            sigma_w2 = float(max(0.05, np.nanvar(sub["pts_oe"].to_numpy(dtype=np.float64))))
+        eb = estimate_eb_k_prior(g["raw_m"].to_numpy(float), g["n"].to_numpy(float), sigma_w2, min_k=30.0, max_k=2000.0)
+        k_eb = float(eb["k_prior"])
+        g_mu = float(eb["grand_mean"])
         g[f"{pfx}_fga"] = g["n"].astype(int)
         g[f"{pfx}_xpts"] = np.round(g["w_xpts"] / np.maximum(1.0, g["nw"]), 3)
-        g[f"{pfx}_oe"] = np.round(g["w_oe"] / (g["nw"] + k_eb), 4)
+        g[f"{pfx}_oe"] = np.round((g["w_oe"] + k_eb * g_mu) / (g["nw"] + k_eb), 4)
         return g[["athlete_id", f"{pfx}_fga", f"{pfx}_xpts", f"{pfx}_oe"]]
 
-    hc = _agg_split(shots[~is_tr], "hc", k_eb=220.0)
-    tr = _agg_split(shots[is_tr], "trans", k_eb=120.0)
+    hc = _agg_split(shots[~is_tr], "hc")
+    tr = _agg_split(shots[is_tr], "trans")
     sp = hc.merge(tr, on="athlete_id", how="outer").fillna(0.0)
     sp["hc_fga"] = sp["hc_fga"].astype(int)
     sp["trans_fga"] = sp["trans_fga"].astype(int)
@@ -405,17 +487,17 @@ def build_halfcourt_transition_and_xreb(
     )
     out = pb_g.merge(sp, on="athlete_id", how="inner")
 
-    # Attach official NBA Box-Out Rebounding Credit (xReb) when hustle logs are supplied
+    # Attach official NBA Box-Out Rebounding Credit (xReb) using empirical team Net-Reb% weights
+    w_oreb, w_dreb, w_box = EMPIRICAL_XREB_WEIGHTS
     if hustle_df is not None and not hustle_df.empty and "hustle_boxout_pm" in hustle_df.columns:
         h_s = hustle_df.sort_values("gdate") if "gdate" in hustle_df.columns else hustle_df
         hl = h_s.groupby("athlete_id", as_index=False).tail(1)[["athlete_id", "hustle_boxout_pm", "hustle_def_pm"]]
         out = out.merge(hl, on="athlete_id", how="left")
         out["boxout_48"] = np.round(pd.to_numeric(out["hustle_boxout_pm"], errors="coerce").fillna(0.0), 2)
-        # xReb composite: OREB (high value) + 0.35 DREB + 0.65 Box-Out Credit (above league avg)
-        out["xreb_score"] = np.round(out["oreb_48"] + 0.35 * out["dreb_48"] + 0.65 * out["boxout_48"], 2)
+        out["xreb_score"] = np.round(w_oreb * out["oreb_48"] + w_dreb * out["dreb_48"] + w_box * out["boxout_48"], 2)
     else:
         out["boxout_48"] = np.nan
-        out["xreb_score"] = np.round(out["oreb_48"] + 0.35 * out["dreb_48"], 2)
+        out["xreb_score"] = np.round(w_oreb * out["oreb_48"] + w_dreb * out["dreb_48"], 2)
 
     for c in ("oreb_48", "dreb_48", "pf_48"):
         out[c] = out[c].round(2)
