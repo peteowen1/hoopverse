@@ -16,9 +16,9 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .constants import clean_schedule, clean_team_box, normalize_team_abbr
+from .constants import clean_player_box, clean_schedule, clean_team_box, normalize_team_abbr
 from .live import NBA_ABBR_TO_FULL_NAME
-from .ratings import build_causal_team_ratings
+from .ratings import build_causal_player_impact_and_roster, build_causal_team_ratings
 
 NBA_EAST: tuple[str, ...] = (
     "ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DET", "IND",
@@ -43,6 +43,111 @@ EMPIRICAL_NBA_MARGIN_SD_REG: float = 13.63
 EMPIRICAL_NBA_MARGIN_SD_PO: float = 14.63
 EMPIRICAL_NBA_B2B_PENALTY: float = -1.35
 EMPIRICAL_NBA_ROS_DRIFT_SD: float = 1.512  # 1/3-season -> end-of-season net_slow drift SD (~55 rem games)
+
+# Empirically fitted 2017-2025 Match-Model composite weights predicting neutral-site game margin:
+#   Regular Season (n=10,774, slope=1.002): (phys_margin_fast, spm, xrapm_5man, top5_xrapm)
+#   Playoffs Only  (n=748,    slope=1.015): (phys_margin_slow, spm, xrapm_5man, top5_xrapm)
+# Notice how Playoff tight 7-8 man rotations drop noisy net_fast and elevate Top-5 Star xRAPM
+# (38/36/34/30/26 min core) to the #1 single predictor (+2.31 pts/SD, raw weight 2.4935)!
+EMPIRICAL_REG_COMPOSITE_WEIGHTS: tuple[float, float, float, float] = (0.3695, 0.6676, 0.4077, 1.3003)
+EMPIRICAL_PO_COMPOSITE_WEIGHTS: tuple[float, float, float, float] = (0.5171, 0.7121, 0.1923, 2.4935)
+PLAYOFF_TOP5_MIN_WEIGHTS: np.ndarray = np.array([38.0, 36.0, 34.0, 30.0, 26.0], dtype=np.float64)
+
+
+def _compute_team_roster_aggregates(
+    player_box: pd.DataFrame,
+    schedule: pd.DataFrame,
+    *,
+    season: int,
+    player_xrapm: pd.DataFrame | None = None,
+    player_impact: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build current-season per-team healthy & recent-30d (spm, xrapm_5man, top5_xrapm) aggregates."""
+    pb_s = clean_player_box(player_box[player_box["season"] == season].copy(), schedule=schedule, league="nba")
+    pb_act = pb_s[~pb_s["dnp"]].copy()
+    if pb_act.empty:
+        return pd.DataFrame()
+
+    # Keep each player on their LATEST active team in `season`
+    lat_tm = (
+        pb_act.sort_values("gdate")
+        .groupby("athlete_id", as_index=False)
+        .tail(1)[["athlete_id", "team"]]
+        .rename(columns={"team": "cur_team"})
+    )
+
+    # Latest causal player SPM (hoop_impact) & expected minutes
+    if player_impact is None or player_impact.empty:
+        pb_hist = player_box[player_box["season"] >= season - 3].copy()
+        sc_hist = schedule[schedule["season"] >= season - 3].copy()
+        p_imp, _ = build_causal_player_impact_and_roster(pb_hist, schedule=sc_hist, league="nba")
+    else:
+        p_imp = player_impact
+
+    min_col = next((c for c in ("min_ewma", "min_ewma_slow", "exp_min") if c in p_imp.columns), None)
+    imp_cols = ["athlete_id", "hoop_impact"] + ([min_col] if min_col else [])
+    lat_imp = p_imp.groupby("athlete_id", as_index=False).tail(1)[imp_cols].copy()
+    if min_col:
+        lat_imp = lat_imp.rename(columns={min_col: "exp_min"})
+    else:
+        lat_imp["exp_min"] = np.nan
+
+    # Latest causal player xRAPM
+    if player_xrapm is not None and not player_xrapm.empty and "xrapm_net" in player_xrapm.columns:
+        xr = player_xrapm.copy()
+        xr["athlete_id"] = xr["athlete_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        if "season" in xr.columns and (xr["season"] == season).any():
+            xr = xr[xr["season"] == season]
+        if "gdate" in xr.columns:
+            xr = xr.sort_values("gdate")
+        lat_xr = xr.groupby("athlete_id", as_index=False).tail(1)[["athlete_id", "xrapm_net"]]
+    else:
+        lat_xr = pd.DataFrame({"athlete_id": lat_imp["athlete_id"], "xrapm_net": lat_imp["hoop_impact"] * 0.55})
+
+    max_d = pb_act["gdate"].max()
+    rec_cut = max_d - pd.Timedelta(days=30)
+
+    def _agg_window(df_win: pd.DataFrame, min_g: int) -> pd.DataFrame:
+        if df_win.empty:
+            return pd.DataFrame(columns=["team", "spm", "xr5", "top5"])
+        tp = df_win.groupby(["team", "athlete_id"], as_index=False).agg(
+            g=("minutes", "size"),
+            mpg=("minutes", "mean"),
+        )
+        tp = tp.merge(lat_tm, on="athlete_id", how="inner")
+        tp = tp[tp["team"] == tp["cur_team"]].copy()
+        tp = tp.merge(lat_imp, on="athlete_id", how="left").merge(lat_xr, on="athlete_id", how="left")
+        tp["hoop_impact"] = pd.to_numeric(tp["hoop_impact"], errors="coerce").fillna(0.0)
+        # Never zero-fill missing xRAPM for low-game injured stars: fall back to scaled causal SPM!
+        tp["xrapm_net"] = pd.to_numeric(tp["xrapm_net"], errors="coerce").fillna(tp["hoop_impact"] * 0.55)
+        tp["exp_min"] = pd.to_numeric(tp["exp_min"], errors="coerce").fillna(tp["mpg"]).clip(4.0, 42.0)
+
+        out_r = []
+        for tm, grp in tp.groupby("team"):
+            elig = grp[grp["g"] >= min_g] if (grp["g"] >= min_g).sum() >= 5 else grp
+            gs = elig.sort_values("exp_min", ascending=False)
+            # Match rapm.py / ratings.py active rotation scaling (~10-man rotation weighted by max(4, exp_min))
+            g10 = gs.head(10)
+            w10 = np.maximum(4.0, g10["exp_min"].to_numpy(dtype=np.float64))
+            spm_v = float(np.average(g10["hoop_impact"].to_numpy(dtype=np.float64), weights=w10))
+            xr5_v = float(5.0 * np.average(g10["xrapm_net"].to_numpy(dtype=np.float64), weights=w10))
+            # Playoff 5-man core weighted (38, 36, 34, 30, 26)
+            g5 = gs.head(5)
+            w5 = PLAYOFF_TOP5_MIN_WEIGHTS[: len(g5)]
+            top5_v = float(np.average(g5["xrapm_net"].to_numpy(dtype=np.float64), weights=w5))
+            out_r.append({"team": tm, "spm": spm_v, "xr5": xr5_v, "top5": top5_v})
+        return pd.DataFrame(out_r)
+
+    full_agg = _agg_window(pb_act, min_g=3).rename(columns={"spm": "spm_po", "xr5": "xr5_po", "top5": "top5_po"})
+    rec_agg = _agg_window(pb_act[pb_act["gdate"] >= rec_cut], min_g=2).rename(
+        columns={"spm": "spm_rec", "xr5": "xr5_rec", "top5": "top5_rec"}
+    )
+    out = full_agg.merge(rec_agg, on="team", how="left")
+    for base in ("spm", "xr5", "top5"):
+        out[f"{base}_rec"] = out[f"{base}_rec"].fillna(out[f"{base}_po"])
+        # Regular-season remaining schedule blends 50% current 30-day health + 50% full-season healthy roster
+        out[f"{base}_reg"] = 0.50 * out[f"{base}_rec"] + 0.50 * out[f"{base}_po"]
+    return out
 
 
 def _fit_empirical_sim_params(
@@ -154,6 +259,9 @@ def simulate_nba_season_and_playoffs(
     team_box: pd.DataFrame,
     schedule: pd.DataFrame,
     *,
+    player_box: pd.DataFrame | None = None,
+    player_xrapm: pd.DataFrame | None = None,
+    player_impact: pd.DataFrame | None = None,
     season: int = 2027,
     n_sim: int = 10000,
     seed: int = 42,
@@ -165,9 +273,11 @@ def simulate_nba_season_and_playoffs(
 ) -> pd.DataFrame:
     """Run vectorized Monte Carlo simulation of remaining NBA regular season, Play-In, Playoffs & Lottery.
 
-    Fits HCA, regular-season/playoff margin SDs, and B2B fatigue strictly on historical prior seasons
-    (< season), scales trial-level strength drift by remaining games and team Kalman rating uncertainty,
-    and preserves consistent per-trial team strength (`net_sim`) across Regular Season, Play-In & Playoffs.
+    When ``player_box`` (and optionally ``player_xrapm`` / ``player_impact``) are supplied, uses the
+    exact empirically fitted 2017-2025 Match-Model Composite team strength for remaining regular-season
+    games (``net_fast + SPM + xRAPM + Top-5 Core``) AND the Playoff Star-Weighted Composite for Play-In
+    and Best-of-7 Playoff series (``net_slow + SPM + xRAPM + elevated Top-5 Playoff Core xRAPM``),
+    sharing a single correlated trial-level team shock across Regular Season, Play-In & Playoffs.
     """
     teams = sorted(NBA_EAST + NBA_WEST)
     t_map = {t: i for i, t in enumerate(teams)}
@@ -187,14 +297,66 @@ def simulate_nba_season_and_playoffs(
     sc_recent = schedule[schedule["season"] >= season - 4].copy()
     tr = build_causal_team_ratings(tb_recent, schedule=sc_recent, league="nba")
     tr_cur = tr[tr["season"] == season].sort_values("gdate").groupby("team", as_index=False).tail(1)
-    net_map = dict(zip(tr_cur["team"], tr_cur["net_slow"]))
+    net_slow_map = dict(zip(tr_cur["team"], tr_cur["net_slow"]))
+    net_fast_map = dict(zip(tr_cur["team"], tr_cur["net_fast"]))
     pace_map = dict(zip(tr_cur["team"], tr_cur["pace_slow"]))
     se_map = dict(zip(tr_cur["team"], tr_cur["rating_se_slow"])) if "rating_se_slow" in tr_cur.columns else {}
-    net_rtg = np.array([float(net_map.get(t, 0.0)) for t in teams], dtype=np.float64)
+    net_slow = np.array([float(net_slow_map.get(t, 0.0)) for t in teams], dtype=np.float64)
+    net_fast = np.array([float(net_fast_map.get(t, 0.0)) for t in teams], dtype=np.float64)
     pace = np.array([float(pace_map.get(t, 99.5)) for t in teams], dtype=np.float64)
     se_raw = np.array([float(se_map.get(t, 0.164)) for t in teams], dtype=np.float64)
     med_se = float(np.nanmedian(se_raw)) if np.isfinite(se_raw).any() else 0.164
     se_scale = np.clip(se_raw / max(1e-6, med_se), 0.70, 1.50)
+
+    # Build Regular-Season Match Composite & Playoff Top-5 Star Composite when player data is provided
+    net_rtg = net_slow.copy()
+    po_rtg = net_slow.copy()
+    if player_box is not None and not player_box.empty:
+        rost_agg = _compute_team_roster_aggregates(
+            player_box,
+            schedule,
+            season=season,
+            player_xrapm=player_xrapm,
+            player_impact=player_impact,
+        )
+        if not rost_agg.empty and len(rost_agg) >= 20:
+            rmap = rost_agg.set_index("team")
+            def _vec(col: str) -> np.ndarray:
+                vals = np.array([float(rmap.loc[t, col]) if t in rmap.index else np.nan for t in teams], dtype=np.float64)
+                mu = float(np.nanmean(vals)) if np.isfinite(vals).any() else 0.0
+                return np.where(np.isfinite(vals), vals, mu)
+
+            ps = pace / 100.0
+            wr_fast, wr_spm, wr_xr, wr_t5 = EMPIRICAL_REG_COMPOSITE_WEIGHTS
+            wp_slow, wp_spm, wp_xr, wp_t5 = EMPIRICAL_PO_COMPOSITE_WEIGHTS
+
+            reg_mgn = (
+                wr_fast * (ps * net_fast)
+                + wr_spm * _vec("spm_reg")
+                + wr_xr * _vec("xr5_reg")
+                + wr_t5 * _vec("top5_reg")
+            )
+            reg_mgn -= float(np.mean(reg_mgn))
+
+            po_mgn = (
+                wp_slow * (ps * net_slow)
+                + wp_spm * _vec("spm_po")
+                + wp_xr * _vec("xr5_po")
+                + wp_t5 * _vec("top5_po")
+            )
+            po_mgn -= float(np.mean(po_mgn))
+
+            # Match true empirical single-team dispersion cap (regular season pred diff SD = 6.42 -> team SD ~ 4.54;
+            # prevents healthy-roster full-season dispersion from over-stretching extreme tails!)
+            reg_sd = float(np.std(reg_mgn))
+            if reg_sd > 5.0:
+                reg_mgn *= 5.0 / reg_sd
+            po_sd = float(np.std(po_mgn))
+            if po_sd > 5.0:
+                po_mgn *= 5.0 / po_sd
+
+            net_rtg = reg_mgn * (100.0 / pace)
+            po_rtg = po_mgn * (100.0 / pace)
 
     # Current W-L record and last played date for regular-season games played so far in `season`
     tb_c = clean_team_box(team_box[team_box["season"] == season].copy(), schedule=schedule, league="nba")
@@ -250,10 +412,12 @@ def simulate_nba_season_and_playoffs(
             rem_games_per_team[hi_g] += 1.0
             rem_games_per_team[ai_g] += 1.0
 
-    # Empirical trial-level team-strength drift scaled by remaining games and Kalman rating uncertainty
-    # Preserved consistently across Regular Season, Play-In, AND Playoffs!
+    # Empirical trial-level team-strength drift scaled by remaining games and Kalman rating uncertainty.
+    # Shared correlated shock `eps_sim` applies to both Regular Season (`net_sim`) and Play-In/Playoffs (`po_sim`)!
     team_drift_sd = EMPIRICAL_NBA_ROS_DRIFT_SD * np.sqrt(np.clip(rem_games_per_team / 55.0, 0.15, 1.50)) * se_scale
-    net_sim = net_rtg[None, :] + rng.normal(0.0, team_drift_sd[None, :], size=(n_sim, n_t))
+    eps_sim = rng.normal(0.0, team_drift_sd[None, :], size=(n_sim, n_t))
+    net_sim = net_rtg[None, :] + eps_sim
+    po_sim = po_rtg[None, :] + eps_sim
     wins_sim = np.broadcast_to(cur_w[None, :], (n_sim, n_t)).copy()
 
     if n_rem > 0:
@@ -299,20 +463,20 @@ def simulate_nba_season_and_playoffs(
 
         # Play-In Tournament: 7v8 -> winner is #7; 9v10 -> winner plays loser of 7v8 for #8
         s7, s8, s9, s10 = seeds[:, 6], seeds[:, 7], seeds[:, 8], seeds[:, 9]
-        w78 = _sim_single_game(s7, s8, net_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
+        w78 = _sim_single_game(s7, s8, po_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
         l78 = np.where(w78 == s7, s8, s7)
-        w910 = _sim_single_game(s9, s10, net_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
+        w910 = _sim_single_game(s9, s10, po_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
         seed7 = w78
-        seed8 = _sim_single_game(l78, w910, net_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
+        seed8 = _sim_single_game(l78, w910, po_sim, pace, rng, hca=hca_po_v, margin_sd=sd_po_v)
         np.add.at(c_playoffs, seed7, 1.0)
         np.add.at(c_playoffs, seed8, 1.0)
 
         # Round 1: (1v8, 4v5) and (3v6, 2v7)
         s1, s2, s3, s4, s5, s6 = seeds[:, 0], seeds[:, 1], seeds[:, 2], seeds[:, 3], seeds[:, 4], seeds[:, 5]
-        r1_a = _sim_bo7_series(s1, seed8, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
-        r1_b = _sim_bo7_series(s4, s5, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
-        r1_c = _sim_bo7_series(s3, s6, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
-        r1_d = _sim_bo7_series(s2, seed7, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        r1_a = _sim_bo7_series(s1, seed8, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        r1_b = _sim_bo7_series(s4, s5, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        r1_c = _sim_bo7_series(s3, s6, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        r1_d = _sim_bo7_series(s2, seed7, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
         for w_arr in (r1_a, r1_b, r1_c, r1_d):
             np.add.at(c_r2, w_arr, 1.0)
 
@@ -321,15 +485,15 @@ def simulate_nba_season_and_playoffs(
         lo_ab = np.where(hi_ab == r1_a, r1_b, r1_a)
         hi_cd = np.where(tie_score[np.arange(n_sim), r1_c] >= tie_score[np.arange(n_sim), r1_d], r1_c, r1_d)
         lo_cd = np.where(hi_cd == r1_c, r1_d, r1_c)
-        cf_1 = _sim_bo7_series(hi_ab, lo_ab, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
-        cf_2 = _sim_bo7_series(hi_cd, lo_cd, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        cf_1 = _sim_bo7_series(hi_ab, lo_ab, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        cf_2 = _sim_bo7_series(hi_cd, lo_cd, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
         np.add.at(c_conf_fin, cf_1, 1.0)
         np.add.at(c_conf_fin, cf_2, 1.0)
 
         # Conference Finals
         hi_cf = np.where(tie_score[np.arange(n_sim), cf_1] >= tie_score[np.arange(n_sim), cf_2], cf_1, cf_2)
         lo_cf = np.where(hi_cf == cf_1, cf_2, cf_1)
-        conf_champ = _sim_bo7_series(hi_cf, lo_cf, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+        conf_champ = _sim_bo7_series(hi_cf, lo_cf, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
         np.add.at(c_finals, conf_champ, 1.0)
 
         # Return non-playoff 7 teams per trial (seeds 10..14 + Play-In losers)
@@ -344,7 +508,7 @@ def simulate_nba_season_and_playoffs(
     # NBA Finals (higher regular-season wins gets HCA)
     hi_fin = np.where(tie_score[np.arange(n_sim), e_champ] >= tie_score[np.arange(n_sim), w_champ], e_champ, w_champ)
     lo_fin = np.where(hi_fin == e_champ, w_champ, e_champ)
-    nba_champ = _sim_bo7_series(hi_fin, lo_fin, net_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
+    nba_champ = _sim_bo7_series(hi_fin, lo_fin, po_sim, pace, rng, hca_playoffs=hca_po_v, margin_sd=sd_po_v)
     np.add.at(c_champ, nba_champ, 1.0)
 
     # Exact 14-team NBA Draft Lottery #1 pick probability
@@ -366,6 +530,7 @@ def simulate_nba_season_and_playoffs(
             "cur_wins": int(cur_w[i]),
             "cur_losses": int(cur_l[i]),
             "net_rtg": round(float(net_rtg[i]), 2),
+            "playoff_rtg": round(float(po_rtg[i]), 2),
             "proj_wins": round(float(np.mean(wins_sim[:, i])), 1),
             "proj_losses": round(82.0 - float(np.mean(wins_sim[:, i])), 1),
             "p_top6": round(float(c_top6[i] / n_sim), 4),
