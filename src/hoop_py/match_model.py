@@ -85,6 +85,9 @@ NBA_TOTAL_FEATS: tuple[str, ...] = (
     "roster_imp_sum",
     "miss_imp_sum",
     "xrapm_tot_net_sum",
+    "ref_tot_pts_oe",
+    "ref_fta_oe",
+    "ref_pf_oe",
 )
 
 NBA_MARGIN_SD_FEATS: tuple[str, ...] = (
@@ -124,7 +127,10 @@ class NBAMatchModel:
 
     def predict_full(self, df: pd.DataFrame) -> pd.DataFrame:
         """Return DataFrame with pred_total, pred_total_sd, pred_margin, pred_margin_sd, p_home_win."""
-        Xt = df[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
+        Xt = np.column_stack([
+            df[c].to_numpy(dtype=np.float64) if c in df.columns else np.zeros(len(df), dtype=np.float64)
+            for c in NBA_TOTAL_FEATS
+        ])
         Xt_s = np.nan_to_num((Xt - self.tot_mu) / self.tot_sd, nan=0.0)
         pred_tot = df["phys_total_slow"].to_numpy(dtype=np.float64) + self.tot_int + Xt_s @ self.tot_coef
 
@@ -178,6 +184,7 @@ def build_nba_match_features(
     team_ratings: pd.DataFrame | None = None,
     team_roster: pd.DataFrame | None = None,
     team_xrapm: pd.DataFrame | None = None,
+    referee_games: pd.DataFrame | None = None,
     rating_config: TeamRatingConfig | None = None,
 ) -> pd.DataFrame:
     """Construct strictly causal pre-game NBA or WNBA match features (< game_date)."""
@@ -385,6 +392,17 @@ def build_nba_match_features(
         (m["h_active_xrapm_off"] - m["a_active_xrapm_def"])
         + (m["a_active_xrapm_off"] - m["h_active_xrapm_def"])
     )
+
+    # Optional strictly causal NBA referee crew tendencies (v9.0: verified WF 2023-25 Totals win)
+    ref_cols = ("ref_tot_pts_oe", "ref_fta_oe", "ref_pf_oe", "ref_home_foul_edge")
+    if referee_games is not None and not referee_games.empty and "game_id" in referee_games.columns:
+        rk = ["game_id"] + [c for c in ref_cols if c in referee_games.columns]
+        rg_sub = referee_games[rk].copy()
+        rg_sub["game_id"] = rg_sub["game_id"].astype(str)
+        rg_sub = rg_sub.drop_duplicates("game_id", keep="last")
+        m = m.merge(rg_sub, on="game_id", how="left")
+    for c in ref_cols:
+        m[c] = pd.to_numeric(m[c], errors="coerce").fillna(0.0) if c in m.columns else 0.0
     return m
 
 
@@ -423,7 +441,10 @@ def fit_nba_match_model(
     # Symmetric Total residual head anchored on exact causal physics expected total.
     # Uses recency-weighted Huber regression (epsilon=1.35) to resist OT/blowout total outliers
     # and prevent upward scoring bias (verified across NBA & WNBA pre-holdout WF 2023-2025).
-    Xt = tr[list(NBA_TOTAL_FEATS)].to_numpy(dtype=np.float64)
+    Xt = np.column_stack([
+        tr[c].to_numpy(dtype=np.float64) if c in tr.columns else np.zeros(len(tr), dtype=np.float64)
+        for c in NBA_TOTAL_FEATS
+    ])
     mu_t = np.nanmean(Xt, axis=0)
     sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
     Xt_s = np.nan_to_num((Xt - mu_t) / sd_t, nan=0.0)

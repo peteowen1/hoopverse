@@ -378,3 +378,146 @@ def test_v8_evaluation_normal_gamma_and_skill_models() -> None:
     assert cal["ll"] < 0.70 and 0.5 < cal["cal_slope"] < 1.6
     bl = fit_oos_logit_blend(y_bin[:150], p_true[:150], np.full(150, 0.5), y_bin[150:], p_true[150:], np.full(150, 0.5))
     assert bl["w_model"] > 0.5 and bl["oos_delta_vs_mkt"] < 0.0
+
+
+def test_v9_copula_simulator_synergy_referees_and_cache_safety(tmp_path) -> None:
+    """Verify v9.0 Gaussian Copula DD/TD monotonicity, Alt-Line ladders, Pair Elasticity causality,
+    Referee causality, Simulator probability conservation, and partial-season cache preservation."""
+    from hoop_py import (
+        PropCopulaModel,
+        build_alt_line_ladder,
+        build_causal_referee_ratings,
+        build_causal_teammate_out_elasticity,
+        sync_league_data,
+    )
+    from hoop_py.simulator import NBA_EAST, NBA_WEST, simulate_nba_season_and_playoffs
+
+    # 1. Copula DD/TD monotonicity & positive correlation boosts joint milestones vs independent
+    corr = np.array([
+        [1.0, 0.30, 0.20, 0.65],
+        [0.30, 1.0, 0.20, 0.10],
+        [0.20, 0.20, 1.0, 0.10],
+        [0.65, 0.10, 0.10, 1.0],
+    ], dtype=np.float64)
+    chol = np.linalg.cholesky(corr)
+    cop = PropCopulaModel(
+        corr_by_pos={0: corr, 1: corr, 2: corr},
+        chol_by_pos={0: chol, 1: chol, 2: chol},
+        global_corr=corr,
+        global_chol=chol,
+    )
+    df_p = pd.DataFrame({
+        "pred_points": [26.0, 12.0],
+        "pred_points_sd": [6.5, 4.5],
+        "pred_rebounds": [11.5, 4.0],
+        "pred_rebounds_sd": [3.5, 2.0],
+        "pred_assists": [9.5, 3.0],
+        "pred_assists_sd": [3.0, 1.8],
+        "pred_fg3m": [2.0, 1.5],
+        "pred_fg3m_sd": [1.5, 1.2],
+    })
+    ms = cop.simulate_milestones(df_p, np.array([2, 0], dtype=np.int32), n_sim=4000, seed=7)
+    assert ms["p_double_double"].iloc[0] > ms["p_double_double"].iloc[1]
+    assert ms["p_double_double"].iloc[0] > ms["p_triple_double"].iloc[0]
+    assert ms["p_triple_double"].iloc[0] > ms["p_triple_double_indep"].iloc[0]
+
+    # 2. Alt-line ladder monotonicity
+    lad = build_alt_line_ladder(24.0, 6.5, prop="points", dist="normal_gamma")
+    assert lad["10+"] > lad["15+"] > lad["20+"] > lad["25+"] > lad["30+"] > lad["35+"]
+
+    # 3. Simulator conservation laws (16 playoff teams, championship sums to 1.0, lottery #1 sums to 1.0)
+    rng = np.random.default_rng(11)
+    teams_30 = list(NBA_EAST) + list(NBA_WEST)
+    tb_rows, sc_rows = [], []
+    gid = 1000
+    for g_idx in range(90):
+        h = teams_30[g_idx % 30]
+        a = teams_30[(g_idx + 7) % 30]
+        if h == a:
+            a = teams_30[(g_idx + 8) % 30]
+        dt_s = str((pd.Timestamp("2026-10-22") + pd.Timedelta(days=g_idx // 3)).date())
+        hs = int(105 + rng.integers(-12, 15))
+        as_ = int(104 + rng.integers(-12, 15))
+        if hs == as_:
+            hs += 2
+        gid += 1
+        sc_rows.append({
+            "game_id": str(gid), "season": 2027, "season_type": 2, "game_date": dt_s,
+            "home_abbreviation": h, "away_abbreviation": a, "neutral_site": False,
+            "status_period": 4, "venue_address_city": "", "notes_headline": "",
+        })
+        if g_idx < 60:
+            for tm, opp, ha, ts, os_ in ((h, a, "home", hs, as_), (a, h, "away", as_, hs)):
+                tb_rows.append({
+                    "game_id": str(gid), "season": 2027, "season_type": 2, "game_date": dt_s,
+                    "team_abbreviation": tm, "opponent_team_abbreviation": opp, "team_home_away": ha,
+                    "team_score": ts, "opponent_team_score": os_,
+                    "field_goals_made": 40, "field_goals_attempted": 86,
+                    "three_point_field_goals_made": 12, "three_point_field_goals_attempted": 34,
+                    "free_throws_made": 14, "free_throws_attempted": 18,
+                    "offensive_rebounds": 10, "defensive_rebounds": 34, "total_rebounds": 44,
+                    "turnovers": 13, "total_turnovers": 13, "fouls": 19,
+                })
+    tb_syn = pd.DataFrame(tb_rows)
+    sc_syn = pd.DataFrame(sc_rows)
+    sim = simulate_nba_season_and_playoffs(tb_syn, sc_syn, season=2027, n_sim=400, seed=42)
+    assert len(sim) == 30
+    assert abs(float(sim["p_champ"].sum()) - 1.0) < 0.02
+    assert abs(float(sim["p_playoffs"].sum()) - 16.0) < 0.05
+    assert abs(float(sim["p_pick1"].sum()) - 1.0) < 0.02
+
+    # 4. Referee causality: first game has 0.0 pre-game expectation; future extreme foul game never leaks backward
+    ref_syn = pd.DataFrame([
+        {
+            "season": 2027, "season_type_id": 2, "game_id": r["game_id"], "game_date": r["game_date"],
+            "home_team_abbr": r["home_abbreviation"], "away_team_abbr": r["away_abbreviation"],
+            "official_id": 9001, "official_name": "Ref Alpha",
+        }
+        for r in sc_rows[:60]
+    ])
+    g_ref1, _ = build_causal_referee_ratings(ref_syn, tb_syn, schedule=sc_syn, league="nba")
+    tb_mut = tb_syn.copy()
+    last_gid = tb_mut["game_id"].iloc[-1]
+    tb_mut.loc[tb_mut["game_id"] == last_gid, "fouls"] = 99.0
+    g_ref2, _ = build_causal_referee_ratings(ref_syn, tb_mut, schedule=sc_syn, league="nba")
+    assert float(g_ref1["ref_pf_oe"].iloc[0]) == 0.0
+    assert np.allclose(g_ref1["ref_pf_oe"].iloc[:-1].to_numpy(), g_ref2["ref_pf_oe"].iloc[:-1].to_numpy())
+
+    # 5. Pair-elasticity causality: mutating final game never changes earlier pre-game boosts
+    pb_rows = []
+    for g_i in range(10):
+        dt_s = str((pd.Timestamp("2026-11-01") + pd.Timedelta(days=g_i * 2)).date())
+        for aid_i, pos_i, mn_i in ((101, "G", 34.0), (102, "G", 28.0 if g_i % 3 != 0 else 0.0), (103, "F", 30.0)):
+            is_d = mn_i <= 0.0
+            pb_rows.append({
+                "game_id": f"G{g_i}", "season": 2027, "season_type": 2, "game_date": dt_s,
+                "athlete_id": aid_i, "athlete_display_name": f"P{aid_i}",
+                "athlete_position_abbreviation": pos_i, "team_abbreviation": "BOS",
+                "opponent_team_abbreviation": "NY", "home_away": "home",
+                "starter": not is_d, "did_not_play": is_d, "reason": "INJURY" if is_d else "",
+                "minutes": mn_i, "points": mn_i * 0.6, "rebounds": mn_i * 0.2,
+                "offensive_rebounds": 1.0, "defensive_rebounds": 4.0, "assists": mn_i * 0.2,
+                "steals": 1.0, "blocks": 0.5, "turnovers": 2.0, "fouls": 2.0, "plus_minus": 2.0,
+                "field_goals_made": 7.0, "field_goals_attempted": 15.0,
+                "three_point_field_goals_made": 2.0, "three_point_field_goals_attempted": 6.0,
+                "free_throws_made": 3.0, "free_throws_attempted": 4.0,
+            })
+    pb_syn = pd.DataFrame(pb_rows)
+    el1 = build_causal_teammate_out_elasticity(pb_syn, league="nba")
+    pb_mut = pb_syn.copy()
+    max_dt = pb_mut["game_date"].max()
+    pb_mut.loc[pb_mut["game_date"] == max_dt, "minutes"] = 48.0
+    el2 = build_causal_teammate_out_elasticity(pb_mut, league="nba")
+    early_gids = set(pb_syn[pb_syn["game_date"] < max_dt]["game_id"].astype(str))
+    m1 = el1[el1["game_id"].isin(early_gids)]["pair_out_min_boost"].to_numpy()
+    m2 = el2[el2["game_id"].isin(early_gids)]["pair_out_min_boost"].to_numpy()
+    assert np.allclose(m1, m2)
+
+    # 6. sync_league_data partial season refresh preserves all prior cached seasons in *_all.parquet
+    for yr in (2025, 2026, 2027):
+        pd.DataFrame({"season": [yr], "x": [yr]}).to_parquet(tmp_path / f"team_box_{yr}.parquet", index=False)
+        pd.DataFrame({"season": [yr], "x": [yr]}).to_parquet(tmp_path / f"player_box_{yr}.parquet", index=False)
+        pd.DataFrame({"season": [yr], "x": [yr]}).to_parquet(tmp_path / f"nba_schedule_{yr}.parquet", index=False)
+    sync_league_data("nba", seasons=[2027], cache_dir=tmp_path, force=False, refresh_latest=False)
+    merged_tb = pd.read_parquet(tmp_path / "nba_team_box_all.parquet")
+    assert sorted(merged_tb["season"].unique().tolist()) == [2025, 2026, 2027]

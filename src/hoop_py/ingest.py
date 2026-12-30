@@ -88,16 +88,17 @@ def sync_league_data(
     out: dict[str, Any] = {}
 
     for kind, tag, prefix, merged_name in spec["tables"]:
-        frames: list[pd.DataFrame] = []
         for yr in seasons_list:
             do_force = force or (refresh_latest and yr == max_yr)
-            p = _download_parquet(
+            _download_parquet(
                 f"{SDV_BASE}/{tag}/{prefix}_{yr}.parquet",
                 cdir / f"{prefix}_{yr}.parquet",
                 force=do_force,
             )
-            if p is not None:
-                frames.append(pd.read_parquet(p))
+        # Always merge ALL cached per-season parquets on disk so a partial season refresh
+        # (e.g. seasons=[2027]) never truncates historical seasons in *_all.parquet.
+        cached_parts = sorted(cdir.glob(f"{prefix}_[0-9][0-9][0-9][0-9].parquet"))
+        frames = [pd.read_parquet(p) for p in cached_parts]
         if frames:
             merged = pd.concat(frames, ignore_index=True)
             out[kind] = _write_parquet_atomic(merged, cdir / merged_name)
@@ -234,6 +235,51 @@ def load_nba_matchups_cache(
     mo = pd.read_parquet(op) if op.exists() else pd.DataFrame()
     md = pd.read_parquet(dp) if dp.exists() else pd.DataFrame()
     return mo, md
+
+
+def sync_nba_referees_and_coaches(
+    seasons: Iterable[int] = tuple(range(2016, 2028)),
+    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+    *,
+    force: bool = False,
+    refresh_latest: bool = True,
+) -> dict[str, pathlib.Path]:
+    """Download official NBA referee assignments (2016-2027) and coach timeout habits from sportsdataverse-data."""
+    out: dict[str, pathlib.Path] = {}
+    seasons_list = sorted({int(s) for s in seasons})
+    max_yr = max(seasons_list) if seasons_list else 2027
+    for yr in seasons_list:
+        do_force = force or (refresh_latest and yr == max_yr)
+        _download_parquet(
+            f"{SDV_BASE}/nba_stats_referee_assignments/nba_referee_assignments_{yr}.parquet",
+            cache_dir / f"nba_referee_assignments_{yr}.parquet",
+            force=do_force,
+        )
+    ref_parts = sorted(cache_dir.glob("nba_referee_assignments_[0-9][0-9][0-9][0-9].parquet"))
+    if ref_parts:
+        out["referees"] = _write_parquet_atomic(
+            pd.concat([pd.read_parquet(p) for p in ref_parts], ignore_index=True),
+            cache_dir / "nba_referee_assignments_all.parquet",
+        )
+    p_coach = _download_parquet(
+        f"{SDV_BASE}/nba_timeout_habits/nba_timeout_habits_coach.parquet",
+        cache_dir / "nba_timeout_habits_coach.parquet",
+        force=force or refresh_latest,
+    )
+    if p_coach is not None:
+        out["coaches"] = p_coach
+    return out
+
+
+def load_nba_referees_and_coaches(
+    cache_dir: pathlib.Path = NBA_CACHE_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load local official NBA referee assignments and head coach timeout habits."""
+    rp = cache_dir / "nba_referee_assignments_all.parquet"
+    cp = cache_dir / "nba_timeout_habits_coach.parquet"
+    r = pd.read_parquet(rp) if rp.exists() else pd.DataFrame()
+    c = pd.read_parquet(cp) if cp.exists() else pd.DataFrame()
+    return r, c
 
 
 def cache_health_summary(league: str = "nba", cache_dir: pathlib.Path | None = None) -> dict[str, Any]:
