@@ -57,6 +57,21 @@ class AgingDraftModel:
         val = np.clip(self.draft_int + self.draft_slope * np.log1p(pk_clean), -4.5, 2.5)
         return float(val) if np.ndim(draft_pick) == 0 else val
 
+    def project_3yr_xrapm(
+        self,
+        current_xrapm: np.ndarray | float,
+        age: np.ndarray | float,
+        *,
+        annual_reversion: float = 0.08,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Project 1-, 2-, and 3-year forward xRAPM using delta-method aging + slight mean reversion."""
+        cur = np.asarray(current_xrapm, dtype=np.float64)
+        a = np.asarray(age, dtype=np.float64)
+        y1 = cur * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a), dtype=np.float64)
+        y2 = y1 * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a + 1.0), dtype=np.float64)
+        y3 = y2 * (1.0 - annual_reversion) + np.asarray(self.expected_annual_delta(a + 2.0), dtype=np.float64)
+        return np.round(y1, 2), np.round(y2, 2), np.round(y3, 2)
+
 
 def build_player_bio_table(
     player_core: pd.DataFrame,

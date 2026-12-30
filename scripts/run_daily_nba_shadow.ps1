@@ -1,6 +1,6 @@
-# Daily automated T-30m NBA v8.0 slate & shadow CLV snapshot runner
-# Scheduled via Windows Task Scheduler (`hoopverse-nba-shadow-t30`) at 10:30 AM & 1:30 PM AEDT
-# (~6:30 PM & 9:30 PM ET, right inside the NBA T-30m confirmed starting-5 window).
+# Daily automated T-30m / T-18m NBA v9.0 slate, shadow CLV & live R2 refresh runner
+# Scheduled via Windows Task Scheduler (`hoopverse-nba-shadow-t30`) at 10:25, 10:42, 13:25, 13:42 AEDT
+# (right inside the NBA T-30m / T-18m confirmed starting-5 + official.nba.com referee window).
 $ErrorActionPreference = "Stop"
 
 $repoDir = "C:\dev\hoopverse"
@@ -17,7 +17,7 @@ if (-not $pythonExe) { $pythonExe = "C:\Python313\python.exe" }
 $ec = $LASTEXITCODE
 if ($ec -eq 0) {
     try {
-        & $pythonExe "$repoDir\scripts\publish_r2_basketball.py" --upcoming-only 2>&1 | Tee-Object -FilePath $logFile -Append
+        & $pythonExe "$repoDir\scripts\publish_r2_basketball.py" --upcoming-only --refresh-futures 2>&1 | Tee-Object -FilePath $logFile -Append
     } catch {
         Write-Warning "R2 upcoming basketball publish failed: $_"
     }
