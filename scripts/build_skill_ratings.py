@@ -85,22 +85,26 @@ def run_league(league: str, seasons: list[int], train_max: int = 2025) -> None:
     r_pa = _weighted_corr(j_pa["passer_sq_created"].to_numpy(float), j_pa["passer_sq_raw_te"].to_numpy(float), j_pa["n_assists_te"].to_numpy(float))
     print(f"  OOS Joint Passer Shot-Quality Created Stability (n={len(j_pa)}): r={r_pa:+.4f}")
 
-    # 3. 5-on-5 Spacing/Gravity & Deterrence OOS check (load full xPts-enriched stint cache, then slice!)
+    # 3. 5-on-5 Per-Shot Off-Ball Spacing/Gravity & Defensive Deterrence OOS check (zero OREB/self-shot confound!)
     stint_szns = list(range(2015, 2028)) if league == "nba" else list(range(2017, 2027))
     stints_all, _ = load_or_extract_pbp_stints(league, seasons=stint_szns)
     stints = stints_all[stints_all["season"].isin(seasons)].copy()
-    lam = 2800.0 if league == "nba" else 1400.0
-    grav_tr = fit_spacing_gravity_and_deterrence(stints, max_season=train_max, lam_off=lam, lam_def=lam, league=league)
-    grav_te = fit_spacing_gravity_and_deterrence(stints, min_season=train_max + 1, lam_off=lam, lam_def=lam, league=league)
+    lam = 2500.0 if league == "nba" else 1200.0
+    grav_tr = fit_spacing_gravity_and_deterrence(
+        stints, shots_df=shots, xpts_geo=xpts_geo, max_season=train_max, lam_off=lam, lam_def=lam, league=league,
+    )
+    grav_te = fit_spacing_gravity_and_deterrence(
+        stints, shots_df=shots, xpts_geo=xpts_geo, min_season=train_max + 1, lam_off=lam, lam_def=lam, league=league,
+    )
     j_gr = grav_tr.merge(grav_te[["athlete_id", "poss_off_raw", "gravity_xpts_off", "deterrence_xpts_def"]], on="athlete_id", how="inner", suffixes=("_tr", "_te"))
     r_go = _weighted_corr(j_gr["gravity_xpts_off_tr"].to_numpy(float), j_gr["gravity_xpts_off_te"].to_numpy(float), j_gr["poss_off_raw_te"].to_numpy(float))
     r_gd = _weighted_corr(j_gr["deterrence_xpts_def_tr"].to_numpy(float), j_gr["deterrence_xpts_def_te"].to_numpy(float), j_gr["poss_off_raw_te"].to_numpy(float))
-    print(f"  OOS 5v5 Gravity/Deterrence Stability (n={len(j_gr)}): Off Gravity r={r_go:+.4f} | Def Deterrence r={r_gd:+.4f}")
+    print(f"  OOS 5v5 Per-Shot Gravity/Deterrence Stability (n={len(j_gr)}): Off-Ball Gravity r={r_go:+.4f} | Def Deterrence r={r_gd:+.4f}")
 
     # Fit full current leaderboards (through max(seasons))
     xshot_full, eb_full = fit_xshot_eb_finishing_ratings(shots, xpts_geo)
     pass_full = fit_joint_shooter_passer_shot_quality(shots, xpts_geo)
-    grav_full = fit_spacing_gravity_and_deterrence(stints, lam_off=lam, lam_def=lam, league=league)
+    grav_full = fit_spacing_gravity_and_deterrence(stints, shots_df=shots, xpts_geo=xpts_geo, lam_off=lam, lam_def=lam, league=league)
 
     board = (
         grav_full

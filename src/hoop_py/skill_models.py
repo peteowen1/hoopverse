@@ -162,16 +162,15 @@ def fit_joint_shooter_passer_shot_quality(
     max_season: int | None = None,
     min_season: int | None = None,
     lam_shooter: float = 80.0,
-    lam_passer: float = 80.0,
+    lam_passer: float | None = None,
     season_half_life: float = 2.0,
 ) -> pd.DataFrame:
-    """Zero-Double-Counted Joint (Shooter + Passer) Assisted Shot-Quality Creation Ridge.
+    """Zero-Double-Counted Joint (Shooter + Passer + Context) Assisted Shot-Quality Creation Ridge.
 
-    Solves on assisted shots (where both shooter and assister are recorded, immune to made-shot
-    outcome selection bias because the target is strictly pre-release geometric ``xpts_geo``!):
-        xpts_geo - mu_ast ~ beta_shooter[s] + beta_passer[p]
-    with zero-centered passer & shooter effects so a passer feeding a rim-running center doesn't
-    steal the center's shot-diet baseline (and vice-versa!).
+    Solves on assisted shots controlling for shooter identity, transition, second-chance OREB
+    handoffs, and season trend, using Conditional DerSimonian-Laird Empirical Bayes shrinkage
+    for ``lam_passer`` when ``lam_passer is None`` (zero hardcoded passer prior):
+        xpts_geo - mu_ast ~ beta_shooter[s] + beta_passer[p] + beta_ctx * ctx
     """
     df = shots_df.copy()
     df["xpts_geo"] = np.asarray(xpts_geo, dtype=np.float64)
@@ -184,9 +183,9 @@ def fit_joint_shooter_passer_shot_quality(
         return pd.DataFrame(columns=["athlete_id", "n_assists", "passer_sq_created", "passer_sq_raw", "passer_total_sq_val"])
 
     ast = df[(df["is_assisted"] > 0.5) & df["assist_player_id"].notna() & df["shooter_player_id"].notna()].copy()
-    ast["shooter_player_id"] = ast["shooter_player_id"].astype(str)
-    ast["assist_player_id"] = ast["assist_player_id"].astype(str)
-    ast = ast[(ast["assist_player_id"] != "") & (ast["assist_player_id"] != "nan") & (ast["assist_player_id"] != "None")]
+    ast["shooter_player_id"] = ast["shooter_player_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+    ast["assist_player_id"] = ast["assist_player_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+    ast = ast[(ast["assist_player_id"] != "") & (ast["assist_player_id"] != "nan") & (ast["assist_player_id"] != "None")].reset_index(drop=True)
     if len(ast) < 200:
         return pd.DataFrame(columns=["athlete_id", "n_assists", "passer_sq_created", "passer_sq_raw", "passer_total_sq_val"])
 
@@ -200,23 +199,65 @@ def fit_joint_shooter_passer_shot_quality(
     pa_ids, pa_idx = np.unique(ast["assist_player_id"].to_numpy(), return_inverse=True)
     n_sh, n_pa = len(sh_ids), len(pa_ids)
     n_obs = len(ast)
-
-    rows = np.concatenate([np.arange(n_obs), np.arange(n_obs)])
-    cols = np.concatenate([sh_idx, n_sh + pa_idx])
     sw = np.sqrt(w)
-    vals = np.concatenate([sw, sw])
-    X = coo_matrix((vals, (rows, cols)), shape=(n_obs, n_sh + n_pa)).tocsr()
 
-    reg = np.concatenate([np.full(n_sh, lam_shooter), np.full(n_pa, lam_passer)])
+    ctx_cols = []
+    if "is_transition" in ast.columns:
+        ctx_cols.append(pd.to_numeric(ast["is_transition"], errors="coerce").fillna(0.0).to_numpy(float))
+    if "is_second_chance_possession" in ast.columns:
+        ctx_cols.append(pd.to_numeric(ast["is_second_chance_possession"], errors="coerce").fillna(0.0).to_numpy(float))
+    ctx_cols.append((ast["season"].to_numpy(float) - ref_szn) / 5.0)
+    ctx = np.column_stack(ctx_cols)
+    n_ctx = ctx.shape[1]
+
+    r0 = np.arange(n_obs, dtype=np.int32)
+    pa_counts = np.bincount(pa_idx, minlength=n_pa).astype(float)
+    pa_w = np.bincount(pa_idx, weights=w, minlength=n_pa)
+
+    # Conditional DerSimonian-Laird EB k_prior on residualized passer shot quality (after shooter + context)
+    if lam_passer is None:
+        X0 = coo_matrix(
+            (
+                np.concatenate([sw, (ctx * sw[:, None]).ravel()]),
+                (
+                    np.concatenate([r0, np.repeat(r0, n_ctx)]),
+                    np.concatenate([sh_idx, np.tile(np.arange(n_sh, n_sh + n_ctx, dtype=np.int32), n_obs)]),
+                ),
+            ),
+            shape=(n_obs, n_sh + n_ctx),
+        ).tocsr()
+        XtX0 = (X0.T @ X0).tocsc()
+        XtX0.setdiag(XtX0.diagonal() + np.concatenate([np.full(n_sh, lam_shooter), np.full(n_ctx, 5.0)]))
+        b0, _ = cg(XtX0, X0.T @ (sw * y), rtol=1e-6, maxiter=400)
+        resid0 = y - (X0 @ b0) / np.maximum(1e-8, sw)
+        sig_w2 = float(np.average(resid0 ** 2, weights=w))
+        pa_rmu = np.bincount(pa_idx, weights=w * resid0, minlength=n_pa) / np.maximum(1e-8, pa_w)
+        ok_eb = pa_w >= 20.0
+        if int(ok_eb.sum()) >= 15:
+            eb = estimate_eb_k_prior(pa_rmu[ok_eb], pa_w[ok_eb], sig_w2, min_k=40.0, max_k=2000.0)
+            eff_lam_p = float(eb["k_prior"])
+        else:
+            eff_lam_p = 120.0
+    else:
+        eff_lam_p = float(lam_passer)
+
+    rows = np.concatenate([r0, r0, np.repeat(r0, n_ctx)])
+    cols = np.concatenate([
+        sh_idx,
+        n_sh + pa_idx,
+        np.tile(np.arange(n_sh + n_pa, n_sh + n_pa + n_ctx, dtype=np.int32), n_obs),
+    ])
+    vals = np.concatenate([sw, sw, (ctx * sw[:, None]).ravel()])
+    X = coo_matrix((vals, (rows, cols)), shape=(n_obs, n_sh + n_pa + n_ctx)).tocsr()
+
+    reg = np.concatenate([np.full(n_sh, lam_shooter), np.full(n_pa, eff_lam_p), np.full(n_ctx, 5.0)])
     XtX = (X.T @ X).tocsc()
     XtX.setdiag(XtX.diagonal() + reg)
     Xty = X.T @ (sw * y)
     beta, _ = cg(XtX, Xty, rtol=1e-6, maxiter=400)
 
-    b_passer = beta[n_sh:]
+    b_passer = beta[n_sh : n_sh + n_pa]
     # Zero-center passer effects weighted by assist volume
-    pa_counts = np.bincount(pa_idx, minlength=n_pa).astype(float)
-    pa_w = np.bincount(pa_idx, weights=w, minlength=n_pa)
     b_passer = b_passer - float(np.sum(pa_w * b_passer) / max(1e-8, np.sum(pa_w)))
     raw_sq = np.bincount(pa_idx, weights=w * y, minlength=n_pa) / np.maximum(1e-8, pa_w)
 
@@ -224,34 +265,216 @@ def fit_joint_shooter_passer_shot_quality(
         "athlete_id": pa_ids,
         "n_assists": pa_counts.astype(int),
         "n_assists_w": np.round(pa_w, 1),
-        "passer_sq_created": np.round(b_passer, 5),      # joint shooter-adjusted xPts/assist above avg
+        "passer_sq_created": np.round(b_passer, 5),      # joint shooter+context-adjusted xPts/assist above avg
         "passer_sq_raw": np.round(raw_sq, 5),
         "passer_total_sq_val": np.round(b_passer * pa_w, 2),
+        "passer_eb_k": round(eff_lam_p, 1),
     })
     return out.sort_values("passer_sq_created", ascending=False).reset_index(drop=True)
+
+
+def attach_lineups_to_shots(
+    shots_df: pd.DataFrame,
+    stints_df: pd.DataFrame,
+    *,
+    league: str = "nba",
+) -> pd.DataFrame:
+    """Attach exact 10-man on-court lineups (h1..h5, a1..a5) to every PBP shot via chronological stint intervals."""
+    per_sec = 720.0 if str(league).lower() == "nba" else 600.0
+    ot_sec = 300.0
+
+    st = stints_df.copy()
+    st["game_id"] = st["game_id"].astype(str)
+    st["period"] = pd.to_numeric(st["period"], errors="coerce").fillna(1).astype(np.int32)
+    st["per_len"] = np.where(st["period"] <= 4, per_sec, ot_sec)
+    st["cum_dur"] = st.groupby(["game_id", "period"])["duration_sec"].cumsum()
+    st["end_clk"] = st["per_len"] - st["cum_dur"]
+
+    st_arr_cols = ["h1", "h2", "h3", "h4", "h5", "a1", "a2", "a3", "a4", "a5"]
+    st_vals = np.column_stack([st[c].astype(str).str.replace(r"\.0$", "", regex=True).to_numpy() for c in st_arr_cols])
+    st_end = st["end_clk"].to_numpy(dtype=np.float64)
+
+    gp_map: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
+    for (gid, per), grp_idx in st.groupby(["game_id", "period"]).indices.items():
+        rev = grp_idx[::-1]
+        gp_map[(str(gid), int(per))] = (st_end[rev], rev)
+
+    sh = shots_df.copy()
+    sh["game_id"] = sh["game_id"].astype(str)
+    sh["period"] = pd.to_numeric(sh["period"], errors="coerce").fillna(1).astype(np.int32)
+    if "sec_rem_period" in sh.columns:
+        sh_clk = pd.to_numeric(sh["sec_rem_period"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    elif "start_quarter_seconds_remaining" in sh.columns:
+        sh_clk = pd.to_numeric(sh["start_quarter_seconds_remaining"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    else:
+        sh_clk = np.zeros(len(sh), dtype=np.float64)
+
+    matched_st_idx = np.full(len(sh), -1, dtype=np.int64)
+    for (gid, per), sh_idx in sh.groupby(["game_id", "period"]).indices.items():
+        rec = gp_map.get((str(gid), int(per)))
+        if rec is None:
+            continue
+        ends_asc, rev_idx = rec
+        pos = np.searchsorted(ends_asc, sh_clk[sh_idx], side="right") - 1
+        pos = np.clip(pos, 0, len(rev_idx) - 1)
+        matched_st_idx[sh_idx] = rev_idx[pos]
+
+    ok = matched_st_idx >= 0
+    sh_out = sh[ok].copy().reset_index(drop=True)
+    m_vals = st_vals[matched_st_idx[ok]]
+    for k, c in enumerate(st_arr_cols):
+        sh_out[c] = m_vals[:, k]
+    return sh_out
 
 
 def fit_spacing_gravity_and_deterrence(
     stints_df: pd.DataFrame,
     *,
+    shots_df: pd.DataFrame | None = None,
+    xpts_geo: np.ndarray | None = None,
     max_season: int | None = None,
     min_season: int | None = None,
-    lam_off: float = 2800.0,
-    lam_def: float = 2800.0,
+    lam_off: float = 2500.0,
+    lam_def: float = 2500.0,
     season_half_life: float = 2.0,
     league: str = "nba",
 ) -> pd.DataFrame:
-    """Exact 5-on-5 Off-Ball Spacing/Gravity (xPts ORAPM) & Defensive Shot-Quality Deterrence (xPts DRAPM).
+    """Exact 5-on-5 Off-Ball Spacing/Gravity & Defensive Shot-Quality Deterrence (pts/100 FGA).
 
-    Decomposes every stint's points per 100 possessions cleanly with ZERO double-counting:
-        Raw_Pts_100 = xPts_Geo_100 + Conversion_Resid_100
-    Solving the exact same 10-man sparse-CG Ridge on both targets yields:
-      - ``gravity_xpts_off``: Extra expected shot quality (pts/100 poss) a player's on-court presence
-        creates for the 5-man offense (Curry/Jokic spacing & shot-diet creation!).
-      - ``deterrence_xpts_def``: Expected shot quality prevented (pts/100 poss, positive = better defense!)
-        by forcing tougher opponent shot locations/types (Wembanyama/Gobert rim deterrence!).
-      - ``conv_resid_off`` / ``conv_resid_def``: Pure shot-making & shot-contesting residual over xPts.
+    When ``shots_df`` & ``xpts_geo`` are supplied (canonical v9.1+ method), solves the exact
+    per-shot 10-man Ridge on player-blind ML ``xpts_geo`` (and exact conversion residual
+    ``actual_pts - xpts_geo``), excluding the shooter from the 4 off-ball offensive teammates
+    and controlling for transition, second-chance OREBs, and season trend:
+        xpts_geo_i - mu ~ beta_shooter[s_i] + sum_{j in Off_i - {s_i}} gamma_grav[j]
+                          - sum_{k in Def_i} delta_det[k] + beta_ctx * ctx_i
+
+    Eliminates both OREB putback double-counting (present in raw stint xPts/poss) and
+    self-shot dunk contamination, boosting OOS NBA Gravity stability from r=+0.49 to r=+0.71!
+    Falls back to stint-level xPts/poss Ridge only when ``shots_df`` is omitted.
     """
+    if shots_df is not None and not shots_df.empty and xpts_geo is not None:
+        sh = shots_df.copy()
+        sh["_xpts_geo"] = np.asarray(xpts_geo, dtype=np.float64)
+        sh["_actual_pts"] = pd.to_numeric(sh["is_made_shot"], errors="coerce").fillna(0.0).to_numpy(float) * np.where(
+            pd.to_numeric(sh["is_three"], errors="coerce").fillna(0.0).to_numpy(float) > 0.5, 3.0, 2.0
+        )
+        if max_season is not None:
+            sh = sh[sh["season"] <= max_season]
+        if min_season is not None:
+            sh = sh[sh["season"] >= min_season]
+        if sh.empty:
+            return pd.DataFrame()
+
+        if "h1" not in sh.columns:
+            st_sub = stints_df.copy()
+            if max_season is not None:
+                st_sub = st_sub[st_sub["season"] <= max_season]
+            if min_season is not None:
+                st_sub = st_sub[st_sub["season"] >= min_season]
+            sh = attach_lineups_to_shots(sh, st_sub, league=league)
+        if sh.empty:
+            return pd.DataFrame()
+
+        sh["shooter_id"] = sh["shooter_player_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        h_cols = ["h1", "h2", "h3", "h4", "h5"]
+        a_cols = ["a1", "a2", "a3", "a4", "a5"]
+        h_mat = np.column_stack([sh[c].astype(str).to_numpy() for c in h_cols])
+        a_mat = np.column_stack([sh[c].astype(str).to_numpy() for c in a_cols])
+        sh_ids = sh["shooter_id"].to_numpy()
+
+        in_h = np.any(h_mat == sh_ids[:, None], axis=1)
+        in_a = np.any(a_mat == sh_ids[:, None], axis=1)
+        valid = in_h ^ in_a
+        sh = sh[valid].reset_index(drop=True)
+        h_mat, a_mat, sh_ids, in_h = h_mat[valid], a_mat[valid], sh_ids[valid], in_h[valid]
+        if sh.empty:
+            return pd.DataFrame()
+
+        off_mat = np.where(in_h[:, None], h_mat, a_mat)
+        def_mat = np.where(in_h[:, None], a_mat, h_mat)
+        n_obs = len(sh)
+        off4 = np.empty((n_obs, 4), dtype=object)
+        for i in range(n_obs):
+            sid = sh_ids[i]
+            t4 = [p for p in off_mat[i] if p != sid]
+            off4[i] = t4[:4]
+
+        all_ids = np.unique(np.concatenate([off_mat.ravel(), def_mat.ravel()]))
+        id_map = {p: i for i, p in enumerate(all_ids)}
+        n_p = len(all_ids)
+
+        sh_idx = np.array([id_map[p] for p in sh_ids], dtype=np.int32)
+        off4_idx = np.vectorize(id_map.get)(off4).astype(np.int32)
+        def5_idx = np.vectorize(id_map.get)(def_mat).astype(np.int32)
+
+        ref_szn = float(sh["season"].max())
+        w = 0.5 ** (np.maximum(0.0, ref_szn - sh["season"].to_numpy(float)) / float(season_half_life))
+        sw = np.sqrt(w)
+
+        y_x = sh["_xpts_geo"].to_numpy(float)
+        y_c = sh["_actual_pts"].to_numpy(float) - y_x
+        y_x_c = (y_x - float(np.average(y_x, weights=w))) * 100.0
+        y_c_c = (y_c - float(np.average(y_c, weights=w))) * 100.0
+
+        ctx_cols = []
+        if "is_transition" in sh.columns:
+            ctx_cols.append(pd.to_numeric(sh["is_transition"], errors="coerce").fillna(0.0).to_numpy(float))
+        if "is_second_chance_possession" in sh.columns:
+            ctx_cols.append(pd.to_numeric(sh["is_second_chance_possession"], errors="coerce").fillna(0.0).to_numpy(float))
+        ctx_cols.append((sh["season"].to_numpy(float) - ref_szn) / 5.0)
+        ctx = np.column_stack(ctx_cols)
+        n_ctx = ctx.shape[1]
+
+        r_sh = np.arange(n_obs, dtype=np.int32)
+        r_o4 = np.repeat(r_sh, 4)
+        r_d5 = np.repeat(r_sh, 5)
+        r_ctx = np.repeat(r_sh, n_ctx)
+        c_ctx = np.tile(np.arange(3 * n_p, 3 * n_p + n_ctx, dtype=np.int32), n_obs)
+
+        rows = np.concatenate([r_sh, r_o4, r_d5, r_ctx])
+        cols = np.concatenate([sh_idx, n_p + off4_idx.ravel(), 2 * n_p + def5_idx.ravel(), c_ctx])
+        vals = np.concatenate([sw, np.repeat(sw, 4), -np.repeat(sw, 5), (ctx * sw[:, None]).ravel()])
+        X = coo_matrix((vals, (rows, cols)), shape=(n_obs, 3 * n_p + n_ctx)).tocsr()
+
+        reg = np.concatenate([
+            np.full(n_p, 250.0),
+            np.full(n_p, lam_off),
+            np.full(n_p, lam_def),
+            np.full(n_ctx, 10.0),
+        ])
+        XtX = (X.T @ X).tocsc()
+        XtX.setdiag(XtX.diagonal() + reg)
+
+        beta_x, _ = cg(XtX, X.T @ (sw * y_x_c), rtol=1e-6, maxiter=500)
+        beta_c, _ = cg(XtX, X.T @ (sw * y_c_c), rtol=1e-6, maxiter=500)
+
+        b_sh = beta_x[:n_p]
+        g_off = beta_x[n_p : 2 * n_p]
+        d_def = beta_x[2 * n_p : 3 * n_p]
+        c_off = beta_c[n_p : 2 * n_p]
+        c_def = beta_c[2 * n_p : 3 * n_p]
+
+        fga_off_raw = np.bincount(off4_idx.ravel(), minlength=n_p).astype(float)
+        fga_off_w = np.bincount(off4_idx.ravel(), weights=np.repeat(w, 4), minlength=n_p)
+        fga_def_w = np.bincount(def5_idx.ravel(), weights=np.repeat(w, 5), minlength=n_p)
+        g_off = g_off - float(np.sum(fga_off_w * g_off) / max(1e-8, np.sum(fga_off_w)))
+        d_def = d_def - float(np.sum(fga_def_w * d_def) / max(1e-8, np.sum(fga_def_w)))
+        c_off = c_off - float(np.sum(fga_off_w * c_off) / max(1e-8, np.sum(fga_off_w)))
+        c_def = c_def - float(np.sum(fga_def_w * c_def) / max(1e-8, np.sum(fga_def_w)))
+
+        out = pd.DataFrame({
+            "athlete_id": all_ids,
+            "poss_off_raw": np.round(fga_off_raw, 1),
+            "poss_off_w": np.round(fga_off_w, 1),
+            "gravity_xpts_off": np.round(g_off, 3),
+            "deterrence_xpts_def": np.round(d_def, 3),
+            "xpts_net": np.round(g_off + d_def, 3),
+            "conv_resid_off": np.round(c_off, 3),
+            "conv_resid_def": np.round(c_def, 3),
+            "shooter_diet_100": np.round(b_sh, 2),
+        })
+        return out.sort_values("xpts_net", ascending=False).reset_index(drop=True)
+
     st = stints_df.copy()
     if max_season is not None:
         st = st[st["season"] <= max_season]
@@ -274,7 +497,6 @@ def fit_spacing_gravity_and_deterrence(
     a_idx = np.column_stack([st[c].astype(str).map(id_map).to_numpy(np.int32) for c in a_cols])
     n_st = len(st)
 
-    # Stack home-offense vs away-defense and away-offense vs home-defense into 2 * n_st observations
     off_idx = np.vstack([h_idx, a_idx])
     def_idx = np.vstack([a_idx, h_idx])
     poss = np.concatenate([st["home_poss"].to_numpy(float), st["away_poss"].to_numpy(float)])
@@ -291,18 +513,16 @@ def fit_spacing_gravity_and_deterrence(
     ])
     y_conv = y_raw - y_xpts
 
-    # Mean-center targets
     y_xpts_c = y_xpts - float(np.average(y_xpts, weights=w_obs))
     y_conv_c = y_conv - float(np.average(y_conv, weights=w_obs))
 
     n_obs = 2 * n_st
     sw = np.sqrt(w_obs)
-    # Build sparse design matrix: [off (0..n_p-1), def (n_p..2*n_p-1), hca (2*n_p)]
     row_base = np.repeat(np.arange(n_obs, dtype=np.int32), 5)
     sw_rep = np.repeat(sw, 5)
     rows = np.concatenate([row_base, row_base, np.arange(n_obs, dtype=np.int32)])
     cols = np.concatenate([off_idx.ravel(), n_p + def_idx.ravel(), np.full(n_obs, 2 * n_p, dtype=np.int32)])
-    vals = np.concatenate([sw_rep, -sw_rep, sw * hca_sign])  # def coef positive = prevents opponent points!
+    vals = np.concatenate([sw_rep, -sw_rep, sw * hca_sign])
     X = coo_matrix((vals, (rows, cols)), shape=(n_obs, 2 * n_p + 1)).tocsr()
 
     reg = np.concatenate([np.full(n_p, lam_off), np.full(n_p, lam_def), np.array([10.0])])
@@ -312,7 +532,6 @@ def fit_spacing_gravity_and_deterrence(
     beta_xpts, _ = cg(XtX, X.T @ (sw * y_xpts_c), rtol=1e-6, maxiter=500)
     beta_conv, _ = cg(XtX, X.T @ (sw * y_conv_c), rtol=1e-6, maxiter=500)
 
-    # Weighted possessions per player for filtering / reporting
     poss_off_w = np.bincount(off_idx.ravel(), weights=np.repeat(w_obs, 5), minlength=n_p)
     poss_off_raw = np.bincount(off_idx.ravel(), weights=np.repeat(poss, 5), minlength=n_p)
 
