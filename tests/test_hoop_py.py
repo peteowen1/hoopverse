@@ -572,3 +572,36 @@ def test_v9_copula_simulator_synergy_referees_and_cache_safety(tmp_path) -> None
     assert _norm_report_name("Nikola Jokić") == "nikola jokic"
     assert _norm_report_name("Dennis Schröder") == "dennis schroder"
     assert _norm_report_name("Moussa Diabaté") == "moussa diabate"
+
+    # 8. Per-shot Off-Ball Gravity excludes shooter (self-dunks don't inflate own off-ball gravity!)
+    from hoop_py import fit_joint_shooter_passer_shot_quality, fit_spacing_gravity_and_deterrence
+    rng_g = np.random.default_rng(19)
+    n_sh_syn = 400
+    pl_pool = [f"P{i}" for i in range(12)]
+    sh_rows = []
+    for k in range(n_sh_syn):
+        # P0 is a pure rim-dunker (takes high-xpts shots himself) but does NOT boost teammates' shots
+        # P1 is an elite off-ball spacer (boosts teammates' xpts by +0.18 whenever P1 is off-ball!)
+        off5 = list(rng_g.choice(pl_pool[:6], size=5, replace=False))
+        def5 = list(rng_g.choice(pl_pool[6:], size=5, replace=False))
+        shooter = off5[0]
+        off4 = [p for p in off5 if p != shooter]
+        xpt = 1.00 + (0.35 if shooter == "P0" else 0.0) + (0.18 if "P1" in off4 else 0.0) + rng_g.normal(0.0, 0.03)
+        sh_rows.append({
+            "game_id": "G1", "season": 2026, "period": 1, "sec_rem_period": 500.0 - k,
+            "shooter_player_id": shooter, "assist_player_id": off4[0], "is_assisted": 1.0,
+            "is_made_shot": 1.0, "is_three": 0.0, "is_transition": 0.0, "is_second_chance_possession": 0.0,
+            "h1": off5[0], "h2": off5[1], "h3": off5[2], "h4": off5[3], "h5": off5[4],
+            "a1": def5[0], "a2": def5[1], "a3": def5[2], "a4": def5[3], "a5": def5[4],
+            "xpts": xpt,
+        })
+    sh_df = pd.DataFrame(sh_rows)
+    gr = fit_spacing_gravity_and_deterrence(
+        pd.DataFrame(), shots_df=sh_df, xpts_geo=sh_df["xpts"].to_numpy(), lam_off=10.0, lam_def=10.0,
+    )
+    g_map = dict(zip(gr["athlete_id"], gr["gravity_xpts_off"]))
+    sd_map = dict(zip(gr["athlete_id"], gr["shooter_diet_100"]))
+    assert g_map["P1"] > g_map["P0"] + 5.0
+    assert sd_map["P0"] > sd_map["P1"] + 3.0
+    pa = fit_joint_shooter_passer_shot_quality(sh_df, sh_df["xpts"].to_numpy(), lam_passer=None)
+    assert not pa.empty and "passer_eb_k" in pa.columns

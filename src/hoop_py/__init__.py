@@ -138,6 +138,7 @@ from .ratings import (
     fit_empirical_game_margin_spm,
 )
 from .skill_models import (
+    attach_lineups_to_shots,
     estimate_eb_k_prior,
     fit_joint_shooter_passer_shot_quality,
     fit_spacing_gravity_and_deterrence,
@@ -305,6 +306,7 @@ __all__ = [
     "crps_nbinom_het",
     "crps_nbinom_fixed",
     "crps_normal_gamma",
+    "attach_lineups_to_shots",
     "estimate_eb_k_prior",
     "fit_xshot_eb_finishing_ratings",
     "fit_joint_shooter_passer_shot_quality",
