@@ -83,6 +83,26 @@ def _build_players_parquet(
     df["season"] = int(season)
     df["pos_group"] = df["pos"].map(normalize_pos_bucket)
 
+    # Attach 1-, 2-, 3-year DARKO delta-method forward xRAPM career trajectory projections
+    try:
+        from hoop_py import build_player_bio_table, fit_aging_and_draft_priors, load_league_player_core
+        pb_l, _, sc_l = load_league_cache(league)
+        core_l = load_league_player_core(league)
+        if not core_l.empty:
+            bio_l = build_player_bio_table(core_l, league=league)
+            ag_m = fit_aging_and_draft_priors(pb_l[pb_l["season"] >= 2010], bio_l, schedule=sc_l[sc_l["season"] >= 2010], league=league, train_max_season=2025)
+            y1, y2, y3 = ag_m.project_3yr_xrapm(
+                pd.to_numeric(df["xrapm_net"], errors="coerce").fillna(0.0).to_numpy(float),
+                pd.to_numeric(df["age_at_game"], errors="coerce").fillna(25.5).to_numpy(float),
+            )
+            df["proj_yr1"] = y1
+            df["proj_yr2"] = y2
+            df["proj_yr3"] = y3
+            df["proj_3yr_delta"] = np.round(y3 - pd.to_numeric(df["xrapm_net"], errors="coerce").fillna(0.0).to_numpy(float), 2)
+    except Exception:
+        for c_p in ("proj_yr1", "proj_yr2", "proj_yr3", "proj_3yr_delta"):
+            df[c_p] = np.nan
+
     # Ensure optional NBA-only tracking cols exist cleanly on WNBA too (NaN -> float64)
     for opt in ("hustle_def_pm", "hustle_boxout_pm", "matchup_def_dpts100", "def_tracking_blend", "boxout_48"):
         if opt not in df.columns:
@@ -91,7 +111,8 @@ def _build_players_parquet(
     keep_cols = [
         "league", "season", "rank", "athlete_id", "player_name", "team", "pos", "pos_group",
         "games", "tot_min", "mpg", "ppg", "rpg", "apg", "age_at_game",
-        "xrapm_net", "xrapm_off", "xrapm_def", "pbp_epv_pm", "pbp_shoot_oe_pm",
+        "xrapm_net", "xrapm_off", "xrapm_def", "proj_yr1", "proj_yr2", "proj_yr3", "proj_3yr_delta",
+        "pbp_epv_pm", "pbp_shoot_oe_pm",
         "pbp_create_pm", "pbp_play_pm", "pbp_def_pm",
         "hustle_def_pm", "matchup_def_dpts100", "def_tracking_blend",
         "gravity_xpts_off", "deterrence_xpts_def", "xpts_net", "conv_resid_off", "conv_resid_def",
@@ -254,6 +275,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Build & publish Basketball R2 Parquets for inthegame.blog")
     ap.add_argument("--no-upload", action="store_true", help="Write local parquets only (skip R2 upload).")
     ap.add_argument("--upcoming-only", action="store_true", help="Only refresh matches.parquet & props.parquet.")
+    ap.add_argument("--refresh-futures", action="store_true", help="Re-run 10,000-trial 2026-27 NBA Season/Playoff/Lottery sim and publish futures.parquet.")
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -293,16 +315,17 @@ def main() -> None:
         to_upload.append((p_teams, f"{R2_PREFIX}/teams.parquet"))
 
         # v9.0 Ecosystem tables: Season/Playoff Futures, Coaches, Referees, 2-Man Synergy
-        sim_csv = NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv"
-        if sim_csv.exists():
-            f_df = pd.read_csv(sim_csv)
-            for c in ("cur_wins", "cur_losses", "rem_games"):
-                if c in f_df.columns:
-                    f_df[c] = pd.to_numeric(f_df[c], errors="coerce").fillna(0).astype(np.int32)
-            p_fut = OUT_DIR / "futures.parquet"
-            f_df.to_parquet(p_fut, index=False)
-            print(f"Built {p_fut.name}: {len(f_df)} rows")
-            to_upload.append((p_fut, f"{R2_PREFIX}/futures.parquet"))
+        if not args.refresh_futures:
+            sim_csv = NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv"
+            if sim_csv.exists():
+                f_df = pd.read_csv(sim_csv)
+                for c in ("cur_wins", "cur_losses", "rem_games"):
+                    if c in f_df.columns:
+                        f_df[c] = pd.to_numeric(f_df[c], errors="coerce").fillna(0).astype(np.int32)
+                p_fut = OUT_DIR / "futures.parquet"
+                f_df.to_parquet(p_fut, index=False)
+                print(f"Built {p_fut.name}: {len(f_df)} rows")
+                to_upload.append((p_fut, f"{R2_PREFIX}/futures.parquet"))
 
         coach_csv = NBA_CACHE_DIR / "v9_nba_coaches.csv"
         if coach_csv.exists():
@@ -339,6 +362,19 @@ def main() -> None:
             s_df.to_parquet(p_syn, index=False)
             print(f"Built {p_syn.name}: {len(s_df)} rows")
             to_upload.append((p_syn, f"{R2_PREFIX}/synergy.parquet"))
+
+    if args.refresh_futures:
+        from hoop_py import simulate_nba_season_and_playoffs
+        _, tb_f, sc_f = load_league_cache("nba")
+        f_df = simulate_nba_season_and_playoffs(tb_f, sc_f, season=2027, n_sim=10000, seed=42)
+        f_df.to_csv(NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv", index=False)
+        for c in ("cur_wins", "cur_losses", "rem_games"):
+            if c in f_df.columns:
+                f_df[c] = pd.to_numeric(f_df[c], errors="coerce").fillna(0).astype(np.int32)
+        p_fut = OUT_DIR / "futures.parquet"
+        f_df.to_parquet(p_fut, index=False)
+        print(f"Refreshed {p_fut.name}: {len(f_df)} rows (10k Monte Carlo trials)")
+        to_upload.append((p_fut, f"{R2_PREFIX}/futures.parquet"))
 
     slate_p = NBA_CACHE_DIR / "upcoming_nba_slate.json"
     if slate_p.exists():
