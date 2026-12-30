@@ -234,8 +234,17 @@ def _build_upcoming_parquets(slate_path: pathlib.Path) -> tuple[pd.DataFrame, pd
 
 
 def _upload_r2(local_path: pathlib.Path, key: str) -> None:
-    cmd = ["npx", "--yes", "wrangler", "r2", "object", "put", f"{R2_BUCKET}/{key}", "--file", str(local_path), "--remote", "--content-type", "application/octet-stream"]
-    res = subprocess.run(cmd, capture_output=True, text=True, shell=True, cwd=r"C:\dev\inthegame-blog")
+    import shutil
+    npx = shutil.which("npx") or "npx"
+    cmd = [
+        npx, "--yes", "wrangler", "r2", "object", "put",
+        f"{R2_BUCKET}/{key}",
+        "--file", str(local_path),
+        "--remote",
+        "--content-type", "application/octet-stream",
+        "--cache-control", "public, max-age=300",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, shell=False, cwd=r"C:\dev\inthegame-blog")
     if res.returncode != 0:
         raise RuntimeError(f"R2 upload failed for {key}:\n{res.stdout}\n{res.stderr}")
     print(f"  [R2 OK] {R2_BUCKET}/{key} ({local_path.stat().st_size:,} bytes)")
@@ -262,6 +271,7 @@ def main() -> None:
         nba_df.to_parquet(p_nba, index=False)
         print(f"Built {p_nba.name}: {len(nba_df)} rows, {len(nba_df.columns)} cols")
         to_upload.append((p_nba, f"{R2_PREFIX}/nba-players.parquet"))
+        to_upload.append((p_nba, f"{R2_PREFIX}/nba-players-v9.parquet"))
 
         wnba_df = _build_players_parquet(
             "wnba",
@@ -274,6 +284,7 @@ def main() -> None:
         wnba_df.to_parquet(p_wnba, index=False)
         print(f"Built {p_wnba.name}: {len(wnba_df)} rows, {len(wnba_df.columns)} cols")
         to_upload.append((p_wnba, f"{R2_PREFIX}/wnba-players.parquet"))
+        to_upload.append((p_wnba, f"{R2_PREFIX}/wnba-players-v9.parquet"))
 
         teams_df = _build_teams_parquet()
         p_teams = OUT_DIR / "teams.parquet"
@@ -338,7 +349,9 @@ def main() -> None:
         p_df.to_parquet(p_pr, index=False)
         print(f"Built {p_m.name}: {len(m_df)} rows | {p_pr.name}: {len(p_df)} rows")
         to_upload.append((p_m, f"{R2_PREFIX}/matches.parquet"))
+        to_upload.append((p_m, f"{R2_PREFIX}/matches-v9.parquet"))
         to_upload.append((p_pr, f"{R2_PREFIX}/props.parquet"))
+        to_upload.append((p_pr, f"{R2_PREFIX}/props-v9.parquet"))
 
     if not args.no_upload:
         for lp, key in to_upload:
