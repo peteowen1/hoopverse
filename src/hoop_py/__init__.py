@@ -160,6 +160,9 @@ from .simulator import (
     NBA_EAST,
     NBA_LOTTERY_PICK1_ODDS,
     NBA_WEST,
+    bo7_series_win_prob_exact,
+    compute_injury_adjusted_playoff_core,
+    price_playoff_series_bo7,
     simulate_nba_season_and_playoffs,
 )
 from .synergy import (
@@ -218,6 +221,9 @@ __all__ = [
     "NBA_EAST",
     "NBA_WEST",
     "NBA_LOTTERY_PICK1_ODDS",
+    "bo7_series_win_prob_exact",
+    "compute_injury_adjusted_playoff_core",
+    "price_playoff_series_bo7",
     "simulate_nba_season_and_playoffs",
     "MATCHUP_DEF_DRAPM_WEIGHTS",
     "MATCHUP_LG_MEANS",

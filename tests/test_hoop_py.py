@@ -624,3 +624,47 @@ def test_v9_copula_simulator_synergy_referees_and_cache_safety(tmp_path) -> None
     assert abs(float(y1) - round(6.0 * 0.831, 2)) < 0.02
     assert float(y3) < float(y2) < float(y1) < 6.0
     assert EMPIRICAL_XREB_WEIGHTS == (1.0, 0.2181, 0.2582)
+
+
+def test_playoff_series_bo7_with_pregame1_injuries() -> None:
+    """Verify injury-adjusted Bo7 playoff series pricer penalizes OUT stars & maintains symmetry."""
+    from hoop_py import (
+        bo7_series_win_prob_exact,
+        compute_injury_adjusted_playoff_core,
+        price_playoff_series_bo7,
+    )
+
+    assert abs(bo7_series_win_prob_exact(0.5, 0.5) - 0.5) < 1e-9
+    eq = price_playoff_series_bo7("BOS", "DEN", higher_net_slow=5.0, lower_net_slow=5.0, is_neutral=True)
+    assert abs(eq["p_higher_series"] - 0.5) < 1e-4
+    assert abs(eq["p_higher_series"] + eq["p_lower_series"] - 1.0) < 1e-6
+
+    # Synthetic 8-man BOS roster with a +5.0 star and 7 bench/role players
+    rows, imp_rows = [], []
+    for g_i, gd in enumerate(["2026-04-01", "2026-04-03", "2026-04-05", "2026-04-07", "2026-04-09"], 1):
+        for p_i in range(8):
+            aid = f"BOS_P{p_i}"
+            nm = "Star One" if p_i == 0 else f"Role Player {p_i}"
+            rows.append({
+                "game_id": f"SG{g_i}", "season": 2026, "season_type": 2, "game_date": gd,
+                "athlete_id": aid, "athlete_display_name": nm,
+                "team_abbreviation": "BOS", "opponent_team_abbreviation": "NY", "home_away": "home",
+                "starter": p_i < 5, "did_not_play": False, "minutes": 36.0 if p_i == 0 else 28.0,
+                "points": 25.0 if p_i == 0 else 10.0, "rebounds": 6.0, "assists": 4.0,
+            })
+            imp_rows.append({"athlete_id": aid, "gdate": gd, "hoop_impact": 5.0 if p_i == 0 else 0.0})
+    pb = pd.DataFrame(rows)
+    pi = pd.DataFrame(imp_rows)
+
+    healthy = compute_injury_adjusted_playoff_core(pb, pi, team="BOS", season=2026, as_of_date="2026-04-15")
+    inj_df = pd.DataFrame([{"gdate": "2026-04-15", "team_abbr": "BOS", "pname_norm": "star one", "p_play": 0.002}])
+    star_out = compute_injury_adjusted_playoff_core(
+        pb, pi, team="BOS", season=2026, as_of_date="2026-04-15", pretip_injuries=inj_df
+    )
+    assert star_out["n_injured"] == 1
+    assert star_out["inj_core"] < healthy["inj_core"] - 1.5
+
+    p_h = price_playoff_series_bo7("BOS", "DEN", higher_net_slow=4.0, lower_net_slow=4.0, higher_inj_core=healthy["inj_core"], lower_inj_core=healthy["inj_core"])
+    p_o = price_playoff_series_bo7("BOS", "DEN", higher_net_slow=4.0, lower_net_slow=4.0, higher_inj_core=star_out["inj_core"], lower_inj_core=healthy["inj_core"])
+    assert p_o["p_higher_series"] < p_h["p_higher_series"] - 0.04
+
