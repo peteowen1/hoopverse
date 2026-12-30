@@ -44,11 +44,30 @@ def main() -> None:
     t0 = time.perf_counter()
     pb, tb, sc = load_league_cache("nba")
 
-    # 1. 2026-27 NBA Season, Play-In, Playoff & Draft Lottery Simulator (10,000 trials!)
-    print("=== 1. 2026-27 NBA SEASON, PLAY-IN, PLAYOFF & LOTTERY SIMULATOR (10,000 TRIALS) ===")
-    sim_df = simulate_nba_season_and_playoffs(tb, sc, season=2027, n_sim=10000, seed=42)
+    # 1. Build core causal ratings + 2026-27 NBA Season, Play-In, Playoff & Lottery Simulator (10,000 trials!)
+    print("=== 1. 2026-27 NBA SEASON, PLAY-IN, PLAYOFF & LOTTERY SIMULATOR (10,000 TRIALS, MATCH + PLAYOFF-STAR COMPOSITE) ===")
+    pb16, tb16, sc16 = pb[pb["season"] >= 2016].copy(), tb[tb["season"] >= 2016].copy(), sc[sc["season"] >= 2016].copy()
+    tr = build_causal_team_ratings(tb16, schedule=sc16, league="nba")
+    p_imp, rost = build_causal_player_impact_and_roster(pb16, schedule=sc16, league="nba")
+    stints, _ = load_or_extract_pbp_stints("nba", seasons=list(range(2015, 2028)))
+    pg_epv = pd.read_parquet(NBA_CACHE_DIR / "per_game_epv_nba_2021_2027.parquet")
+    c_epv = build_causal_pbp_epv_player_ratings(pg_epv, pb16, sc16, league="nba")
+    xrapm = build_causal_xrapm_ratings(stints, pb16, player_impact=p_imp, pbp_epv_ratings=c_epv, schedule=sc16, league="nba")
+    xr_rost = build_causal_team_xrapm_roster(pb16, xrapm, pbp_epv_df=c_epv, schedule=sc16, league="nba")
+    # Save unfiltered latest player xRAPM (incl. low-game injured stars) for fast daily --refresh-futures
+    xr_lat_all = (
+        xrapm[xrapm["season"] >= 2025]
+        .sort_values("gdate")
+        .groupby("athlete_id", as_index=False)
+        .tail(1)[["athlete_id", "season", "gdate", "xrapm_off", "xrapm_def", "xrapm_net"]]
+    )
+    xr_lat_all.to_parquet(NBA_CACHE_DIR / "v9_nba_player_xrapm_latest.parquet", index=False)
+
+    sim_df = simulate_nba_season_and_playoffs(
+        tb, sc, player_box=pb, player_xrapm=xrapm, player_impact=p_imp, season=2027, n_sim=10000, seed=42
+    )
     sim_df.to_csv(NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv", index=False)
-    print(sim_df[["team", "conference", "cur_wins", "cur_losses", "net_rtg", "proj_wins", "p_playoffs", "p_finals", "p_champ", "p_pick1"]].head(12).to_string(index=False))
+    print(sim_df[["team", "conference", "cur_wins", "cur_losses", "net_rtg", "playoff_rtg", "proj_wins", "p_playoffs", "p_finals", "p_champ", "p_pick1"]].head(12).to_string(index=False))
     print("\n  Top 6 Draft Lottery #1 Pick Odds:")
     print(sim_df.sort_values("p_pick1", ascending=False)[["team", "cur_wins", "cur_losses", "proj_wins", "p_pick1"]].head(6).to_string(index=False))
 
@@ -69,14 +88,6 @@ def main() -> None:
 
     # 3. NBA Head Coach Over-Roster + ATO EPV + Timeout Habits
     print(f"\n=== 3. NBA HEAD COACH OVER-ROSTER + ATO EPV + TIMEOUT HABITS [{time.perf_counter()-t0:.1f}s] ===")
-    pb16, tb16, sc16 = pb[pb["season"] >= 2016].copy(), tb[tb["season"] >= 2016].copy(), sc[sc["season"] >= 2016].copy()
-    tr = build_causal_team_ratings(tb16, schedule=sc16, league="nba")
-    p_imp, rost = build_causal_player_impact_and_roster(pb16, schedule=sc16, league="nba")
-    stints, _ = load_or_extract_pbp_stints("nba", seasons=list(range(2015, 2028)))
-    pg_epv = pd.read_parquet(NBA_CACHE_DIR / "per_game_epv_nba_2021_2027.parquet")
-    c_epv = build_causal_pbp_epv_player_ratings(pg_epv, pb16, sc16, league="nba")
-    xrapm = build_causal_xrapm_ratings(stints, pb16, player_impact=p_imp, pbp_epv_ratings=c_epv, schedule=sc16, league="nba")
-    xr_rost = build_causal_team_xrapm_roster(pb16, xrapm, pbp_epv_df=c_epv, schedule=sc16, league="nba")
     mdf = build_nba_match_features(tb16, schedule=sc16, league="nba", team_ratings=tr, team_roster=rost, team_xrapm=xr_rost)
 
     pbp_nba = load_prepared_pbp("nba", seasons=list(range(2021, 2028)))

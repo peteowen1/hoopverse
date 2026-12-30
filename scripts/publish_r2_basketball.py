@@ -365,15 +365,25 @@ def main() -> None:
 
     if args.refresh_futures:
         from hoop_py import simulate_nba_season_and_playoffs
-        _, tb_f, sc_f = load_league_cache("nba")
-        f_df = simulate_nba_season_and_playoffs(tb_f, sc_f, season=2027, n_sim=10000, seed=42)
+        pb_f, tb_f, sc_f = load_league_cache("nba")
+        xr_pq = NBA_CACHE_DIR / "v9_nba_player_xrapm_latest.parquet"
+        lb_p = NBA_CACHE_DIR / "v7_leaderboard_nba_2027.csv"
+        if xr_pq.exists():
+            xr_f = pd.read_parquet(xr_pq)[["athlete_id", "xrapm_net"]]
+        elif lb_p.exists():
+            xr_f = pd.read_csv(lb_p)[["athlete_id", "xrapm_net"]]
+        else:
+            xr_f = None
+        f_df = simulate_nba_season_and_playoffs(
+            tb_f, sc_f, player_box=pb_f, player_xrapm=xr_f, season=2027, n_sim=10000, seed=42
+        )
         f_df.to_csv(NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv", index=False)
         for c in ("cur_wins", "cur_losses", "rem_games"):
             if c in f_df.columns:
                 f_df[c] = pd.to_numeric(f_df[c], errors="coerce").fillna(0).astype(np.int32)
         p_fut = OUT_DIR / "futures.parquet"
         f_df.to_parquet(p_fut, index=False)
-        print(f"Refreshed {p_fut.name}: {len(f_df)} rows (10k Monte Carlo trials)")
+        print(f"Refreshed {p_fut.name}: {len(f_df)} rows (10k Monte Carlo trials, Match + Playoff-Star composite)")
         to_upload.append((p_fut, f"{R2_PREFIX}/futures.parquet"))
 
     slate_p = NBA_CACHE_DIR / "upcoming_nba_slate.json"
