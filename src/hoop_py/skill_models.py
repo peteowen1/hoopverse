@@ -334,8 +334,8 @@ def fit_spacing_gravity_and_deterrence(
     xpts_geo: np.ndarray | None = None,
     max_season: int | None = None,
     min_season: int | None = None,
-    lam_off: float = 2500.0,
-    lam_def: float = 2500.0,
+    lam_off: float | None = None,
+    lam_def: float | None = None,
     season_half_life: float = 2.0,
     league: str = "nba",
 ) -> pd.DataFrame:
@@ -348,10 +348,15 @@ def fit_spacing_gravity_and_deterrence(
         xpts_geo_i - mu ~ beta_shooter[s_i] + sum_{j in Off_i - {s_i}} gamma_grav[j]
                           - sum_{k in Def_i} delta_det[k] + beta_ctx * ctx_i
 
-    Eliminates both OREB putback double-counting (present in raw stint xPts/poss) and
-    self-shot dunk contamination, boosting OOS NBA Gravity stability from r=+0.49 to r=+0.71!
+    Pre-holdout CV (<= 2024 -> Val 2025) optimal asymmetric shrinkage defaults (Off-Ball Gravity
+    has ~3x higher SNR than 5-man Def Deterrence):
+      - NBA:  lam_off = 1200.0, lam_def = 4000.0
+      - WNBA: lam_off = 600.0,  lam_def = 2500.0
     Falls back to stint-level xPts/poss Ridge only when ``shots_df`` is omitted.
     """
+    is_nba = str(league).lower() == "nba"
+    eff_lam_off = float((1200.0 if is_nba else 600.0) if lam_off is None else lam_off)
+    eff_lam_def = float((4000.0 if is_nba else 2500.0) if lam_def is None else lam_def)
     if shots_df is not None and not shots_df.empty and xpts_geo is not None:
         sh = shots_df.copy()
         sh["_xpts_geo"] = np.asarray(xpts_geo, dtype=np.float64)
@@ -438,8 +443,8 @@ def fit_spacing_gravity_and_deterrence(
 
         reg = np.concatenate([
             np.full(n_p, 250.0),
-            np.full(n_p, lam_off),
-            np.full(n_p, lam_def),
+            np.full(n_p, eff_lam_off),
+            np.full(n_p, eff_lam_def),
             np.full(n_ctx, 10.0),
         ])
         XtX = (X.T @ X).tocsc()
@@ -525,7 +530,7 @@ def fit_spacing_gravity_and_deterrence(
     vals = np.concatenate([sw_rep, -sw_rep, sw * hca_sign])
     X = coo_matrix((vals, (rows, cols)), shape=(n_obs, 2 * n_p + 1)).tocsr()
 
-    reg = np.concatenate([np.full(n_p, lam_off), np.full(n_p, lam_def), np.array([10.0])])
+    reg = np.concatenate([np.full(n_p, eff_lam_off), np.full(n_p, eff_lam_def), np.array([10.0])])
     XtX = (X.T @ X).tocsc()
     XtX.setdiag(XtX.diagonal() + reg)
 

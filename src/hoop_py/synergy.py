@@ -234,7 +234,13 @@ def fit_two_man_lineup_synergy(
         a_pts = st["away_pts"].to_numpy(float)
 
     h_net_obs = 100.0 * (h_pts / hp - a_pts / ap)
-    h_net_exp = (h_off - a_def) - (a_off - h_def) + np.where(st["neutral_site"].astype(bool), 0.0, 2.2)
+    h_add_net = (h_off - a_def) - (a_off - h_def)
+    non_neut = ~st["neutral_site"].astype(bool).to_numpy()
+    if non_neut.any():
+        emp_hca = float(np.average((h_net_obs - h_add_net)[non_neut], weights=poss[non_neut]))
+    else:
+        emp_hca = 0.0
+    h_net_exp = h_add_net + np.where(non_neut, emp_hca, 0.0)
     h_resid = h_net_obs - h_net_exp
 
     # Accumulate pair sums across all 10 unordered pairs per 5-man lineup
