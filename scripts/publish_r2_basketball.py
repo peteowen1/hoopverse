@@ -1,11 +1,15 @@
 """Build & publish compact Basketball (NBA & WNBA) Parquets to Cloudflare R2 (`inthegame-data/basketball/`).
 
-Publishes 5 compact, hyparquet-friendly Parquets powering `https://inthegame.blog/basketball/`:
-  1. `basketball/nba-players.parquet`   — NBA 2027 xRAPM + PBP EPV + Hustle/Matchup DRAPM + v8 xShot/Passer/Gravity skills
-  2. `basketball/wnba-players.parquet`  — WNBA 2026 xRAPM + PBP EPV + v8 xShot/Passer/Gravity skills
+Publishes 9 compact, hyparquet-friendly Parquets powering `https://inthegame.blog/basketball/`:
+  1. `basketball/nba-players.parquet`   — NBA 2027 xRAPM + PBP EPV + Hustle/Matchup DRAPM + v8 xShot/Passer/Gravity + v9 Half-Court/Transition & xReb
+  2. `basketball/wnba-players.parquet`  — WNBA 2026 xRAPM + PBP EPV + v8 xShot/Passer/Gravity + v9 Half-Court/Transition & xReb
   3. `basketball/teams.parquet`         — NBA (30 teams, 2027) & WNBA (15 teams, 2026) Opponent-Adjusted Ridge Team Ratings
-  4. `basketball/matches.parquet`       — Live upcoming NBA v8.1 match forecasts (from upcoming_nba_slate.json)
-  5. `basketball/props.parquet`         — Live upcoming NBA v8.1 player prop projections (PTS/PRA/REB/AST/3PM)
+  4. `basketball/matches.parquet`       — Live upcoming NBA v9.0 match forecasts (with Referee Crew tendencies)
+  5. `basketball/props.parquet`         — Live upcoming NBA v9.0 player prop projections + Correlated Copula DD/TD %
+  6. `basketball/futures.parquet`       — 2026-27 NBA Season, Play-In, Playoff Bracket & Draft Lottery Simulator (10,000 trials)
+  7. `basketball/coaches.parquet`       — NBA Head Coach Over-Roster Margin + ATO EPV/100 + Timeout Habits (2016-2026)
+  8. `basketball/referees.parquet`      — Official NBA Referee Crew Tendencies (PF/FTA/Totals/Home Whistle OE, 2016-2027)
+  9. `basketball/synergy.parquet`       — Non-Additive 2-Man Lineup Synergy (NBA 2025-27 & WNBA 2024-26)
 """
 from __future__ import annotations
 
@@ -46,7 +50,13 @@ def _clean_id(s: pd.Series) -> pd.Series:
     return s.astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
 
 
-def _build_players_parquet(league: str, v7_csv: pathlib.Path, v8_csv: pathlib.Path, season: int) -> pd.DataFrame:
+def _build_players_parquet(
+    league: str,
+    v7_csv: pathlib.Path,
+    v8_csv: pathlib.Path,
+    season: int,
+    hc_csv: pathlib.Path | None = None,
+) -> pd.DataFrame:
     v7 = pd.read_csv(v7_csv)
     v8 = pd.read_csv(v8_csv)
     v7["athlete_id"] = _clean_id(v7["athlete_id"])
@@ -60,12 +70,21 @@ def _build_players_parquet(league: str, v7_csv: pathlib.Path, v8_csv: pathlib.Pa
     ]
     v8_keep = v8[[c for c in skill_cols if c in v8.columns]].drop_duplicates("athlete_id")
     df = v7.merge(v8_keep, on="athlete_id", how="left")
+
+    if hc_csv is not None and hc_csv.exists():
+        hc = pd.read_csv(hc_csv)
+        hc["athlete_id"] = _clean_id(hc["athlete_id"])
+        hc_cols = [
+            "athlete_id", "hc_fga", "hc_xpts", "hc_oe", "trans_fga", "trans_xpts",
+            "trans_oe", "trans_shot_share", "oreb_48", "dreb_48", "boxout_48", "xreb_score",
+        ]
+        df = df.merge(hc[[c for c in hc_cols if c in hc.columns]].drop_duplicates("athlete_id"), on="athlete_id", how="left")
     df["league"] = league.upper()
     df["season"] = int(season)
     df["pos_group"] = df["pos"].map(normalize_pos_bucket)
 
     # Ensure optional NBA-only tracking cols exist cleanly on WNBA too (NaN -> float64)
-    for opt in ("hustle_def_pm", "hustle_boxout_pm", "matchup_def_dpts100", "def_tracking_blend"):
+    for opt in ("hustle_def_pm", "hustle_boxout_pm", "matchup_def_dpts100", "def_tracking_blend", "boxout_48"):
         if opt not in df.columns:
             df[opt] = np.nan
 
@@ -78,18 +97,17 @@ def _build_players_parquet(league: str, v7_csv: pathlib.Path, v8_csv: pathlib.Pa
         "gravity_xpts_off", "deterrence_xpts_def", "xpts_net", "conv_resid_off", "conv_resid_def",
         "fga_total", "xshot_oe_all", "xshot_oe_rim", "xshot_oe_mid2", "xshot_oe_corner3", "xshot_oe_ab3",
         "n_assists", "passer_sq_created", "passer_total_sq_val",
+        "hc_fga", "hc_xpts", "hc_oe", "trans_fga", "trans_xpts", "trans_oe", "trans_shot_share",
+        "oreb_48", "dreb_48", "boxout_48", "xreb_score",
     ]
     out = df[[c for c in keep_cols if c in df.columns]].copy()
     # Cast ints to int32 (avoids BigInt friction in JS hyparquet) and round floats cleanly
-    for c in ("season", "rank", "games"):
-        if c in out.columns:
-            out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0).astype(np.int32)
-    for c in ("fga_total", "n_assists"):
+    for c in ("season", "rank", "games", "fga_total", "n_assists", "hc_fga", "trans_fga"):
         if c in out.columns:
             out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0).astype(np.int32)
     for c in out.columns:
         if pd.api.types.is_float_dtype(out[c]):
-            dp = 4 if c in ("xshot_oe_all", "xshot_oe_rim", "xshot_oe_mid2", "xshot_oe_corner3", "xshot_oe_ab3", "passer_sq_created") else 2
+            dp = 4 if c in ("xshot_oe_all", "xshot_oe_rim", "xshot_oe_mid2", "xshot_oe_corner3", "xshot_oe_ab3", "passer_sq_created", "hc_oe", "trans_oe") else (3 if c in ("hc_xpts", "trans_xpts", "trans_shot_share") else 2)
             out[c] = out[c].round(dp).astype(np.float64)
     return out.sort_values("xrapm_net", ascending=False).reset_index(drop=True)
 
@@ -172,6 +190,9 @@ def _build_upcoming_parquets(slate_path: pathlib.Path) -> tuple[pd.DataFrame, pd
             "away_out": ", ".join(m.get("away_out_players", [])),
             "home_q": ", ".join(m.get("home_questionable_players", [])),
             "away_q": ", ".join(m.get("away_questionable_players", [])),
+            "referees": ", ".join(m.get("referees", [])),
+            "ref_tot_pts_oe": float(m.get("ref_tot_pts_oe", 0.0)),
+            "ref_pf_oe": float(m.get("ref_pf_oe", 0.0)),
         })
     matches_df = pd.DataFrame(m_rows)
 
@@ -203,6 +224,8 @@ def _build_upcoming_parquets(slate_path: pathlib.Path) -> tuple[pd.DataFrame, pd
             "fg3m_sd": float(props.get("fg3m", {}).get("sd", 0.0)),
             "pra": float(props.get("pra", {}).get("mean", 0.0)),
             "pra_sd": float(props.get("pra", {}).get("sd", 0.0)),
+            "p_double_double": float(p.get("p_double_double", 0.0)),
+            "p_triple_double": float(p.get("p_triple_double", 0.0)),
         })
     props_df = pd.DataFrame(p_rows)
     if not props_df.empty:
@@ -233,6 +256,7 @@ def main() -> None:
             NBA_CACHE_DIR / "v7_leaderboard_nba_2027.csv",
             NBA_CACHE_DIR / "v8_skill_ratings_nba_2027.csv",
             2027,
+            hc_csv=NBA_CACHE_DIR / "v9_nba_hc_trans_xreb.csv",
         )
         p_nba = OUT_DIR / "nba-players.parquet"
         nba_df.to_parquet(p_nba, index=False)
@@ -244,6 +268,7 @@ def main() -> None:
             WNBA_CACHE_DIR / "v7_leaderboard_wnba_2026.csv",
             WNBA_CACHE_DIR / "v8_skill_ratings_wnba_2026.csv",
             2026,
+            hc_csv=WNBA_CACHE_DIR / "v9_wnba_hc_trans_xreb.csv",
         )
         p_wnba = OUT_DIR / "wnba-players.parquet"
         wnba_df.to_parquet(p_wnba, index=False)
@@ -255,6 +280,54 @@ def main() -> None:
         teams_df.to_parquet(p_teams, index=False)
         print(f"Built {p_teams.name}: {len(teams_df)} rows ({int((teams_df['league']=='NBA').sum())} NBA + {int((teams_df['league']=='WNBA').sum())} WNBA)")
         to_upload.append((p_teams, f"{R2_PREFIX}/teams.parquet"))
+
+        # v9.0 Ecosystem tables: Season/Playoff Futures, Coaches, Referees, 2-Man Synergy
+        sim_csv = NBA_CACHE_DIR / "v9_nba_2027_season_sim.csv"
+        if sim_csv.exists():
+            f_df = pd.read_csv(sim_csv)
+            for c in ("cur_wins", "cur_losses", "rem_games"):
+                if c in f_df.columns:
+                    f_df[c] = pd.to_numeric(f_df[c], errors="coerce").fillna(0).astype(np.int32)
+            p_fut = OUT_DIR / "futures.parquet"
+            f_df.to_parquet(p_fut, index=False)
+            print(f"Built {p_fut.name}: {len(f_df)} rows")
+            to_upload.append((p_fut, f"{R2_PREFIX}/futures.parquet"))
+
+        coach_csv = NBA_CACHE_DIR / "v9_nba_coaches.csv"
+        if coach_csv.exists():
+            c_df = pd.read_csv(coach_csv)
+            for c in ("games", "last_season", "ato_poss_w", "challenge_timeouts"):
+                if c in c_df.columns:
+                    c_df[c] = pd.to_numeric(c_df[c], errors="coerce").fillna(0).astype(np.int32)
+            p_cch = OUT_DIR / "coaches.parquet"
+            c_df.to_parquet(p_cch, index=False)
+            print(f"Built {p_cch.name}: {len(c_df)} rows")
+            to_upload.append((p_cch, f"{R2_PREFIX}/coaches.parquet"))
+
+        ref_csv = NBA_CACHE_DIR / "v9_nba_referees.csv"
+        if ref_csv.exists():
+            r_df = pd.read_csv(ref_csv)
+            for c in ("games", "last_season"):
+                if c in r_df.columns:
+                    r_df[c] = pd.to_numeric(r_df[c], errors="coerce").fillna(0).astype(np.int32)
+            p_ref = OUT_DIR / "referees.parquet"
+            r_df.to_parquet(p_ref, index=False)
+            print(f"Built {p_ref.name}: {len(r_df)} rows")
+            to_upload.append((p_ref, f"{R2_PREFIX}/referees.parquet"))
+
+        syn_parts = []
+        for lg_s, scsv in [("NBA", NBA_CACHE_DIR / "v9_nba_synergy_pairs.csv"), ("WNBA", WNBA_CACHE_DIR / "v9_wnba_synergy_pairs.csv")]:
+            if scsv.exists():
+                sd = pd.read_csv(scsv).head(250).copy()
+                sd["league"] = lg_s
+                syn_parts.append(sd)
+        if syn_parts:
+            s_df = pd.concat(syn_parts, ignore_index=True)
+            s_df["shared_poss"] = pd.to_numeric(s_df["shared_poss"], errors="coerce").fillna(0).astype(np.int32)
+            p_syn = OUT_DIR / "synergy.parquet"
+            s_df.to_parquet(p_syn, index=False)
+            print(f"Built {p_syn.name}: {len(s_df)} rows")
+            to_upload.append((p_syn, f"{R2_PREFIX}/synergy.parquet"))
 
     slate_p = NBA_CACHE_DIR / "upcoming_nba_slate.json"
     if slate_p.exists():

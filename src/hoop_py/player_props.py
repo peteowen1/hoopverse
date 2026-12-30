@@ -91,6 +91,7 @@ MIN_FEATS_CONFIRMED: tuple[str, ...] = (
     "min_share_active",
     "cons_min_anchor",
     "usg_share_active",
+    "pair_out_min_boost",
 )
 
 MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
@@ -128,6 +129,7 @@ MIN_FEATS_PRE_LINEUP: tuple[str, ...] = (
     "min_share_active",
     "cons_min_anchor",
     "usg_share_active",
+    "pair_out_min_boost",
 )
 
 # Backward-compatible export alias
@@ -201,7 +203,10 @@ class NBAPropModels:
     def predict_frame(self, df: pd.DataFrame) -> pd.DataFrame:
         """Return DataFrame of point predictions & distributional scales for every row in ``df``."""
         m_cols = MIN_FEATS_CONFIRMED if self.mode == "confirmed" else MIN_FEATS_PRE_LINEUP
-        X_min = df[list(m_cols)].to_numpy(dtype=np.float64)
+        X_min = np.column_stack([
+            df[c].to_numpy(dtype=np.float64) if c in df.columns else np.zeros(len(df), dtype=np.float64)
+            for c in m_cols
+        ])
         pred_min = np.clip(self.minutes_head.predict(X_min), 4.0, 44.0)
         min_sd = self.minutes_head.predict_sd(pred_min, pred_min, df["min_sd_slow"].to_numpy(dtype=np.float64))
 
@@ -445,6 +450,7 @@ def build_causal_nba_player_features(
     bio_df: pd.DataFrame | None = None,
     hustle_df: pd.DataFrame | None = None,
     pretip_injuries: pd.DataFrame | None = None,
+    include_pair_elasticity: bool = True,
 ) -> pd.DataFrame:
     """Build strictly causal pre-tipoff NBA or WNBA player-game features (game_date < current_game_date)."""
     cfg = config or NBAPropConfig()
@@ -1008,6 +1014,16 @@ def build_causal_nba_player_features(
         df_out["hustle_boxout_pm"] = 0.0
         df_out["opp_hustle_def"] = 0.0
 
+    # Strictly causal (< gdate) player-pair teammate-out elasticity (v9.0: WF 2024-25 win overall & INJ>=25)
+    pair_cols = ("pair_out_min_boost", "pair_out_pts_boost", "pair_out_ast_boost", "pair_out_reb_boost")
+    if include_pair_elasticity:
+        from .synergy import build_causal_teammate_out_elasticity
+        p_el = build_causal_teammate_out_elasticity(player_box, schedule=schedule, league=league)
+        if not p_el.empty:
+            df_out = df_out.merge(p_el[["game_id", "athlete_id", *pair_cols]], on=["game_id", "athlete_id"], how="left")
+    for c in pair_cols:
+        df_out[c] = pd.to_numeric(df_out[c], errors="coerce").fillna(0.0) if c in df_out.columns else 0.0
+
     # Strictly causal (< gdate) trailing 90-day league centering on opp_active_xrapm_def & opp_hustle_def:
     # eliminates multi-season +0.88 SD / -0.83 SD era drift down to 0.01 SD while cutting points/PRA bias ~25%!
     for _c_col in ("opp_active_xrapm_def", "opp_hustle_def"):
@@ -1211,6 +1227,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["cons_pts_anchor"].to_numpy(dtype=np.float64),
             df["age_at_game"].to_numpy(dtype=np.float64),
             df["opp_hustle_def"].to_numpy(dtype=np.float64),
+            df["pair_out_pts_boost"].to_numpy(dtype=np.float64) if "pair_out_pts_boost" in df.columns else np.zeros(len(df), dtype=np.float64),
         ])
         if prop == "pra":
             cols.extend([
@@ -1222,6 +1239,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
                 df["reb_share_active"].to_numpy(dtype=np.float64),
                 df["ast_share_active"].to_numpy(dtype=np.float64),
                 df["hustle_boxout_pm"].to_numpy(dtype=np.float64),
+                (df["pair_out_reb_boost"].to_numpy(dtype=np.float64) + df["pair_out_ast_boost"].to_numpy(dtype=np.float64)) if "pair_out_reb_boost" in df.columns else np.zeros(len(df), dtype=np.float64),
             ])
     elif prop == "rebounds":
         cols.extend([
@@ -1238,6 +1256,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["cons_reb_anchor"].to_numpy(dtype=np.float64),
             df["height_in"].to_numpy(dtype=np.float64),
             df["hustle_boxout_pm"].to_numpy(dtype=np.float64),
+            df["pair_out_reb_boost"].to_numpy(dtype=np.float64) if "pair_out_reb_boost" in df.columns else np.zeros(len(df), dtype=np.float64),
         ])
     elif prop == "assists":
         cols.extend([
@@ -1254,6 +1273,7 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["cons_ast_anchor"].to_numpy(dtype=np.float64),
             df["usg_share_active"].to_numpy(dtype=np.float64),
             df["opp_hustle_def"].to_numpy(dtype=np.float64),
+            df["pair_out_ast_boost"].to_numpy(dtype=np.float64) if "pair_out_ast_boost" in df.columns else np.zeros(len(df), dtype=np.float64),
         ])
     elif prop == "fg3m":
         cols.extend([
@@ -1301,7 +1321,10 @@ def fit_nba_player_prop_models(
     tr = feat_df[msk].copy()
 
     m_cols = MIN_FEATS_CONFIRMED if mode == "confirmed" else MIN_FEATS_PRE_LINEUP
-    X_min = tr[list(m_cols)].to_numpy(dtype=np.float64)
+    X_min = np.column_stack([
+        tr[c].to_numpy(dtype=np.float64) if c in tr.columns else np.zeros(len(tr), dtype=np.float64)
+        for c in m_cols
+    ])
     y_min = tr["minutes"].to_numpy(dtype=np.float64)
     min_hsd = tr["min_sd_slow"].to_numpy(dtype=np.float64)
 

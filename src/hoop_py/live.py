@@ -498,7 +498,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v8.1" if use_v7_stack else "v8.1_fast",
+            "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -550,7 +550,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v8.1" if use_v7_stack else "v8.1_fast",
+            "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -690,21 +690,24 @@ def score_upcoming_nba_slate(
     tr_all = build_causal_team_ratings(tb_aug_1, schedule=sc_base)
     p_imp_all, rost_all = build_causal_player_impact_and_roster(pb_aug_1, schedule=sc_base)
 
-    # Optional full v7.0 stack (luck-adjusted xRAPM + PBP EPV + Bio + Hustle)
+    # Optional full v9.0 stack (luck-adjusted xRAPM + PBP EPV + Bio + Hustle + Official Referees)
     xrapm_all = None
     c_epv_all = None
     xr_rost_all = None
     bio_df = None
     hustle_df = None
+    ref_games_all = None
+    live_ref_crews: dict[tuple[str, str], list[str]] = {}
     if use_v7_stack:
         from .bio_aging import build_causal_hustle_ratings, build_player_bio_table
-        from .ingest import NBA_CACHE_DIR, load_league_player_core, load_nba_hustle_cache
+        from .ingest import NBA_CACHE_DIR, load_league_player_core, load_nba_hustle_cache, load_nba_referees_and_coaches
         from .rapm import (
             build_causal_pbp_epv_player_ratings,
             build_causal_team_xrapm_roster,
             build_causal_xrapm_ratings,
             load_or_extract_pbp_stints,
         )
+        from .referees_coaches import build_causal_referee_ratings, fetch_live_nba_referees
 
         core = load_league_player_core("nba")
         if not core.empty:
@@ -712,6 +715,35 @@ def score_upcoming_nba_slate(
         gh, gl = load_nba_hustle_cache()
         if not gh.empty and not gl.empty:
             hustle_df = build_causal_hustle_ratings(pb_aug_1[pb_aug_1["season"] >= 2016], gh, gl, schedule=sc_base, league="nba")
+        ref_hist, _ = load_nba_referees_and_coaches()
+        if not ref_hist.empty:
+            ref_games_all, ref_lb = build_causal_referee_ratings(ref_hist, tb_base[tb_base["season"] >= 2016], schedule=sc_base, league="nba")
+            try:
+                live_r = fetch_live_nba_referees(timeout=10)
+                if not live_r.empty and not ref_lb.empty:
+                    ref_by_nm = {
+                        str(rw.official_name).strip().lower(): (float(rw.tot_pts_oe), float(rw.fta_oe), float(rw.pf_oe), float(rw.home_whistle_oe))
+                        for rw in ref_lb.itertuples(index=False)
+                    }
+                    up_ref_rows = []
+                    for lr in live_r.itertuples(index=False):
+                        live_ref_crews[(str(lr.home_team), str(lr.away_team))] = list(lr.officials)
+                    for gid_u, um in up_meta.items():
+                        offs = live_ref_crews.get((um["home_team"], um["away_team"]), [])
+                        vals = [ref_by_nm[o.strip().lower()] for o in offs if o.strip().lower() in ref_by_nm]
+                        if vals:
+                            arr = np.mean(vals, axis=0)
+                            up_ref_rows.append({
+                                "game_id": gid_u,
+                                "ref_tot_pts_oe": float(arr[0]),
+                                "ref_fta_oe": float(arr[1]),
+                                "ref_pf_oe": float(arr[2]),
+                                "ref_home_foul_edge": float(arr[3]),
+                            })
+                    if up_ref_rows:
+                        ref_games_all = pd.concat([ref_games_all, pd.DataFrame(up_ref_rows)], ignore_index=True)
+            except Exception:
+                pass
         szns_st = sorted(int(s) for s in pb_base["season"].dropna().unique())
         st_path = NBA_CACHE_DIR / f"stints_nba_{min(szns_st)}_{max(szns_st)}.parquet"
         if st_path.exists():
@@ -725,7 +757,10 @@ def score_upcoming_nba_slate(
             )
             xr_rost_all = build_causal_team_xrapm_roster(pb_aug_1, xrapm_all, pbp_epv_df=c_epv_all, schedule=sc_base, league="nba")
 
-    mdf_all = build_nba_match_features(tb_aug_1, schedule=sc_base, team_ratings=tr_all, team_roster=rost_all, team_xrapm=xr_rost_all)
+    mdf_all = build_nba_match_features(
+        tb_aug_1, schedule=sc_base, team_ratings=tr_all, team_roster=rost_all,
+        team_xrapm=xr_rost_all, referee_games=ref_games_all,
+    )
     mdf_hist = mdf_all[~mdf_all["game_id"].isin(up_gids_1)].copy()
     mdf_up = mdf_all[mdf_all["game_id"].isin(up_gids_1)].copy()
 
@@ -800,6 +835,23 @@ def score_upcoming_nba_slate(
     for c in pred_up.columns:
         feat_up[c] = pred_up[c].to_numpy()
 
+    # Fit Correlated Gaussian Copula for exact Double-Double / Triple-Double probabilities (v9.0)
+    feat_up["p_double_double"] = 0.0
+    feat_up["p_triple_double"] = 0.0
+    try:
+        from .correlated_props import fit_prop_copula_model
+        copula_model = fit_prop_copula_model(
+            feat_hist, pm_pre, train_max_season=max_hist_szn, train_min_season=max(2019, min_fit_szn),
+        )
+        if not feat_up.empty:
+            ms_up = copula_model.simulate_milestones(
+                feat_up, feat_up["pos_bucket"].to_numpy(dtype=np.int32), n_sim=4000, seed=42,
+            )
+            feat_up["p_double_double"] = ms_up["p_double_double"].to_numpy()
+            feat_up["p_triple_double"] = ms_up["p_triple_double"].to_numpy()
+    except Exception:
+        pass
+
     matches_out: list[dict[str, Any]] = []
     for r in mdf_up.itertuples(index=False):
         meta = up_meta[str(r.game_id)]
@@ -807,6 +859,9 @@ def score_upcoming_nba_slate(
             **meta,
             "home_team_name": NBA_ABBR_TO_FULL_NAME.get(meta["home_team"], meta["home_team"]),
             "away_team_name": NBA_ABBR_TO_FULL_NAME.get(meta["away_team"], meta["away_team"]),
+            "referees": live_ref_crews.get((meta["home_team"], meta["away_team"]), []),
+            "ref_tot_pts_oe": round(float(getattr(r, "ref_tot_pts_oe", 0.0)), 2),
+            "ref_pf_oe": round(float(getattr(r, "ref_pf_oe", 0.0)), 2),
             "pred_margin": round(float(r.pred_margin), 2),
             "pred_margin_sd": round(float(r.pred_margin_sd), 2),
             "p_home_win": round(float(r.p_home_win), 4),
@@ -853,6 +908,8 @@ def score_upcoming_nba_slate(
                     for ln in lines
                 },
             }
+        p_dd_val = float(getattr(r, "p_double_double", 0.0))
+        p_td_val = float(getattr(r, "p_triple_double", 0.0))
         props_out.append({
             "game_id": gid_s,
             "game_date": up_meta[gid_s]["game_date"],
@@ -870,6 +927,8 @@ def score_upcoming_nba_slate(
             "p_play": round(float(p_play), 4),
             "pred_minutes": round(float(r.pred_minutes), 2),
             "pred_minutes_sd": round(float(r.pred_minutes_sd), 2),
+            "p_double_double": round(p_dd_val, 4),
+            "p_triple_double": round(p_td_val, 4),
             "missing_team_min": round(float(r.missing_team_min), 1),
             "missing_same_pos_min": round(float(r.missing_same_pos_min), 1),
             "props": prop_cards,
@@ -878,7 +937,7 @@ def score_upcoming_nba_slate(
 
     return {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": "v8.0" if use_v7_stack else "v8.0_fast",
+        "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
         "nba_injury_report_label": (live_lineups or {}).get("nba_pdf_label", ""),
         "nba_injury_report_url": (live_lineups or {}).get("nba_pdf_url", ""),
         "slate_date": str(first_up_date.date()),

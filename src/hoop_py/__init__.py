@@ -58,8 +58,10 @@ from .ingest import (
     load_nba_hustle_cache,
     load_nba_injury_reports,
     load_nba_matchups_cache,
+    load_nba_referees_and_coaches,
     sync_league_data,
     sync_nba_data,
+    sync_nba_referees_and_coaches,
     sync_wnba_data,
 )
 from .injuries import (
@@ -139,6 +141,28 @@ from .skill_models import (
     fit_spacing_gravity_and_deterrence,
     fit_xshot_eb_finishing_ratings,
 )
+from .correlated_props import (
+    PropCopulaModel,
+    build_alt_line_ladder,
+    evaluate_milestones_oos,
+    fit_prop_copula_model,
+)
+from .referees_coaches import (
+    build_causal_referee_ratings,
+    build_coach_ratings,
+    build_halfcourt_transition_and_xreb,
+    fetch_live_nba_referees,
+)
+from .simulator import (
+    NBA_EAST,
+    NBA_LOTTERY_PICK1_ODDS,
+    NBA_WEST,
+    simulate_nba_season_and_playoffs,
+)
+from .synergy import (
+    build_causal_teammate_out_elasticity,
+    fit_two_man_lineup_synergy,
+)
 from .wpa import (
     DualTrackWPModel,
     attach_prematch_strength_to_pbp,
@@ -175,7 +199,23 @@ __all__ = [
     "load_nba_hustle_cache",
     "load_nba_injury_reports",
     "load_nba_matchups_cache",
+    "load_nba_referees_and_coaches",
+    "sync_nba_referees_and_coaches",
     "cache_health_summary",
+    "PropCopulaModel",
+    "fit_prop_copula_model",
+    "build_alt_line_ladder",
+    "evaluate_milestones_oos",
+    "build_causal_teammate_out_elasticity",
+    "fit_two_man_lineup_synergy",
+    "fetch_live_nba_referees",
+    "build_causal_referee_ratings",
+    "build_coach_ratings",
+    "build_halfcourt_transition_and_xreb",
+    "NBA_EAST",
+    "NBA_WEST",
+    "NBA_LOTTERY_PICK1_ODDS",
+    "simulate_nba_season_and_playoffs",
     "MATCHUP_DEF_DRAPM_WEIGHTS",
     "MATCHUP_LG_MEANS",
     "build_causal_matchup_tracking_ratings",
