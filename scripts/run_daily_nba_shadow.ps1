@@ -19,7 +19,7 @@ if ($env:PATH -notlike "*C:\Program Files\nodejs*") {
 $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $pythonExe) { $pythonExe = "C:\Python313\python.exe" }
 
-& $pythonExe "$repoDir\scripts\export_upcoming_nba.py" --sync --mode confirmed *>&1 | Tee-Object -FilePath $logFile
+& $pythonExe "$repoDir\scripts\export_upcoming_nba.py" --sync --mode confirmed *>&1 | Out-File -FilePath $logFile -Encoding utf8
 $ec = $LASTEXITCODE
 
 if ($ec -eq 0) {
