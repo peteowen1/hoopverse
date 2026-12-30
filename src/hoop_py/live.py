@@ -280,6 +280,78 @@ def fetch_espn_nba_injuries(*, timeout: int = 20) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
+NBA_DAILY_LINEUPS_URL = "https://stats.nba.com/js/data/leaders/00_daily_lineups_{date_ymd}.json"
+_STARTER_POSITIONS = frozenset({"PG", "SG", "SF", "PF", "C"})
+
+
+def parse_official_nba_daily_lineups(payload: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Parse official NBA `00_daily_lineups_{YYYYMMDD}.json` payload into confirmed starters & inactives.
+
+    Strictly accepts ONLY `lineupStatus == "Confirmed"` (never `"Expected"`) for confirmed starting-5
+    flags, and extracts all `rosterStatus == "Inactive"` players as confirmed scratches.
+    """
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for g in payload.get("games", []) or []:
+        ht_blk = g.get("homeTeam") or {}
+        at_blk = g.get("awayTeam") or {}
+        ht = normalize_team_abbr(ht_blk.get("teamAbbreviation", ""))
+        at = normalize_team_abbr(at_blk.get("teamAbbreviation", ""))
+        if ht not in NBA_30 or at not in NBA_30:
+            continue
+
+        def _extract(blk: dict[str, Any]) -> tuple[set[str], set[str]]:
+            st_s: set[str] = set()
+            in_s: set[str] = set()
+            for p in blk.get("players", []) or []:
+                nm = _norm_name(p.get("playerName") or f"{p.get('firstName', '')} {p.get('lastName', '')}")
+                if not nm:
+                    continue
+                rs = str(p.get("rosterStatus", "") or "").strip().lower()
+                ls = str(p.get("lineupStatus", "") or "").strip().lower()
+                pos = str(p.get("position", "") or "").strip().upper()
+                if rs == "inactive":
+                    in_s.add(nm)
+                elif ls == "confirmed" and pos in _STARTER_POSITIONS:
+                    st_s.add(nm)
+            return st_s, in_s
+
+        h_st, h_in = _extract(ht_blk)
+        a_st, a_in = _extract(at_blk)
+        out[(ht, at)] = {
+            "home_starters": h_st,
+            "away_starters": a_st,
+            "home_inactive": h_in,
+            "away_inactive": a_in,
+            "lineups_confirmed": (len(h_st) == 5 and len(a_st) == 5),
+        }
+    return out
+
+
+def fetch_official_nba_daily_lineups(
+    dates_ymd: list[str],
+    *,
+    timeout: int = 12,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Fetch official NBA T-30m daily starting-5 & inactive lineups for the given YYYYMMDD dates."""
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Referer": "https://www.nba.com/",
+        "Accept": "application/json",
+    }
+    by_date_match: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for d_str in sorted(set(dates_ymd)):
+        try:
+            r = requests.get(NBA_DAILY_LINEUPS_URL.format(date_ymd=d_str), headers=hdrs, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            parsed = parse_official_nba_daily_lineups(r.json())
+            for (ht, at), info in parsed.items():
+                by_date_match[(d_str, ht, at)] = info
+        except Exception:
+            continue
+    return by_date_match
+
+
 def fetch_live_nba_lineups(
     *,
     as_of_date: str | pd.Timestamp | None = None,
@@ -287,19 +359,22 @@ def fetch_live_nba_lineups(
     include_nba_pdf: bool = True,
     timeout: int = 15,
 ) -> dict[str, Any]:
-    """Fetch live T-30m NBA tipoff times, confirmed starting-5 / inactives (ESPN summary), and official NBA injury PDF."""
+    """Fetch live T-30m NBA tipoff times, official NBA T-30m confirmed starting-5 / inactives, ESPN summary, and official NBA injury PDF."""
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_et = now_utc.astimezone(ET_TZ)
     base_d = pd.Timestamp(as_of_date).date() if as_of_date is not None else now_et.date()
 
-    hdrs = {"User-Agent": "ITG-Hoopverse/7.0", "Accept": "application/json"}
+    hdrs = {"User-Agent": "ITG-Hoopverse/9.1", "Accept": "application/json"}
     games_meta: dict[str, dict[str, Any]] = {}
     starters_by_gt: dict[tuple[str, str], set[str]] = {}
     inactive_by_gt: dict[tuple[str, str], set[str]] = {}
     espn_game_inj_rows: list[dict[str, Any]] = []
 
-    for d_off in range(max(1, int(horizon_days) + 1)):
-        d_str = (base_d + dt.timedelta(days=d_off)).strftime("%Y%m%d")
+    date_strs = [(base_d + dt.timedelta(days=d_off)).strftime("%Y%m%d") for d_off in range(max(1, int(horizon_days) + 1))]
+    # Official NBA T-30m daily lineups JSON (publishes Confirmed starting-5 & Inactive scratches ~30m before tip!)
+    nba_official_lineups = fetch_official_nba_daily_lineups(date_strs, timeout=min(timeout, 12))
+
+    for d_str in date_strs:
         try:
             rsb = requests.get(f"{ESPN_NBA_SCOREBOARD_URL}?dates={d_str}", headers=hdrs, timeout=timeout)
             if rsb.status_code != 200:
@@ -337,6 +412,15 @@ def fetch_live_nba_lineups(
             a_starters: set[str] = set()
             h_inact: set[str] = set()
             a_inact: set[str] = set()
+            lineup_src = "none"
+            nba_lu = nba_official_lineups.get((d_str, ht, at))
+            if nba_lu is not None:
+                h_starters |= set(nba_lu["home_starters"])
+                a_starters |= set(nba_lu["away_starters"])
+                h_inact |= set(nba_lu["home_inactive"])
+                a_inact |= set(nba_lu["away_inactive"])
+                if nba_lu["lineups_confirmed"]:
+                    lineup_src = "nba_official_daily_lineups"
             try:
                 rsum = requests.get(f"{ESPN_NBA_SUMMARY_URL}?event={gid}", headers=hdrs, timeout=timeout)
                 if rsum.status_code == 200:
@@ -356,10 +440,12 @@ def fetch_live_nba_lineups(
                             if a.get("didNotPlay"):
                                 in_set.add(nm)
                         if t_ab == ht:
-                            h_starters |= st_set
+                            if len(h_starters) < 5:
+                                h_starters |= st_set
                             h_inact |= in_set
                         elif t_ab == at:
-                            a_starters |= st_set
+                            if len(a_starters) < 5:
+                                a_starters |= st_set
                             a_inact |= in_set
                     for ib in js.get("injuries", []) or []:
                         t_ab = normalize_team_abbr((ib.get("team") or {}).get("abbreviation", ""))
@@ -384,6 +470,8 @@ def fetch_live_nba_lineups(
             except Exception:
                 pass
 
+            if lineup_src == "none" and len(h_starters) == 5 and len(a_starters) == 5:
+                lineup_src = "espn_summary"
             starters_by_gt[(gid, ht)] = h_starters
             starters_by_gt[(gid, at)] = a_starters
             inactive_by_gt[(gid, ht)] = h_inact
@@ -396,6 +484,7 @@ def fetch_live_nba_lineups(
                 "minutes_to_tipoff": min_to_tip,
                 "status_name": st_name,
                 "lineups_confirmed": (len(h_starters) == 5 and len(a_starters) == 5),
+                "lineup_source": lineup_src,
                 "n_confirmed_starters_home": len(h_starters),
                 "n_confirmed_starters_away": len(a_starters),
             }
