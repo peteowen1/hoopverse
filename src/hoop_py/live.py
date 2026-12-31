@@ -587,7 +587,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
+            "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -639,7 +639,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
+            "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -920,6 +920,38 @@ def score_upcoming_nba_slate(
         if m_c.any():
             pred_up.loc[m_c] = pm_conf.predict_frame(feat_up.loc[m_c])
 
+    # Strictly causal trailing 60-day multiplicative centering (v9.5, panna transfer):
+    # uses ONLY strictly OOS rows from the current season predicted by a prior-season model!
+    centering_scales_out: dict[str, float] = {}
+    if use_v7_stack and prop_models is None and not feat_up.empty:
+        from .player_props import (
+            DEFAULT_CENTERED_PROPS,
+            apply_prop_centering_factors,
+            compute_causal_prop_centering_factors,
+        )
+        cur_szn_hist = feat_hist[
+            (feat_hist["season"] == max_hist_szn)
+            & (feat_hist["n_prev_games"] >= 5)
+            & (feat_hist["min_ewma_slow"] >= 14.0)
+        ]
+        if len(cur_szn_hist) >= 1000 and max_hist_szn > max(2019, min_fit_szn):
+            try:
+                pm_lag = fit_nba_player_prop_models(
+                    feat_hist,
+                    train_max_season=max_hist_szn - 1,
+                    train_min_season=max(2019, min_fit_szn),
+                    config=prop_config,
+                    mode="pre_lineup",
+                )
+                p_cur_oos = pm_lag.predict_frame(cur_szn_hist)
+                c_factors = compute_causal_prop_centering_factors(
+                    cur_szn_hist, p_cur_oos, props=DEFAULT_CENTERED_PROPS, win_days=60, k_prior=400.0,
+                )
+                pred_up = apply_prop_centering_factors(pred_up, c_factors, use_latest=True)
+                centering_scales_out = {k: round(float(v.get("__latest__", 1.0)), 4) for k, v in c_factors.items()}
+            except Exception:
+                pass
+
     for c in pred_up.columns:
         feat_up[c] = pred_up[c].to_numpy()
 
@@ -1025,7 +1057,8 @@ def score_upcoming_nba_slate(
 
     return {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": "v9.0" if use_v7_stack else "v9.0_fast",
+        "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
+        "prop_centering_scales": centering_scales_out,
         "nba_injury_report_label": (live_lineups or {}).get("nba_pdf_label", ""),
         "nba_injury_report_url": (live_lineups or {}).get("nba_pdf_url", ""),
         "slate_date": str(first_up_date.date()),

@@ -432,11 +432,13 @@ def build_pretipoff_team_roster_strength(
 
         for gid, tm in gt_pairs:
             gnum = tm_gnum[tm]
-            # Candidate roster: recent 8 games + any same-season teammate (captures stars returning from >8-game injury!)
+            # Candidate roster: recent 8 games + any same-season teammate (captures stars returning from >8-game injury!).
+            # Once a team has played >= 1 game in the current season (gnum >= 1), require last_season_seen == szn_i so
+            # prior-season April tanking G-Leaguers and summer departures never pollute Games 2-8 of the new season.
             recent_8: set[int] = set()
             for rs in tm_recent_roster[tm][-8:]:
                 for pi in rs:
-                    if last_team.get(pi) == tm:
+                    if last_team.get(pi) == tm and (gnum == 0 or last_season_seen.get(pi) == szn_i):
                         recent_8.add(pi)
             cand_pool = set(recent_8)
             for pi in tm_season_roster[tm]:
@@ -453,6 +455,8 @@ def build_pretipoff_team_roster_strength(
             for pi in cand_pool:
                 em = (min_num[pi] + 2.0 * 14.0) / (min_den[pi] + 2.0) if min_den[pi] > 0.0 else 12.0
                 if em < 6.0:
+                    continue
+                if gnum >= 1 and last_season_seen.get(pi) != szn_i:
                     continue
                 pn = aid_to_pnorm.get(pi, "")
                 gm = max(0, gnum - last_tm_gnum.get(pi, gnum))
