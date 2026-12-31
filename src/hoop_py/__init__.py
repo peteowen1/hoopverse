@@ -65,9 +65,12 @@ from .ingest import (
     sync_wnba_data,
 )
 from .injuries import (
+    DEFAULT_LISTED_GM_PROB,
     DEFAULT_STATUS_PLAY_PROB,
+    DEFAULT_UNLISTED_EM_GM_PROB,
     build_pretipoff_team_roster_strength,
     calibrate_injury_status_probs,
+    calibrate_pretipoff_play_tables,
     parse_pretipoff_injury_reports,
 )
 from .live import (
@@ -234,8 +237,11 @@ __all__ = [
     "fit_aging_and_draft_priors",
     "build_causal_hustle_ratings",
     "DEFAULT_STATUS_PLAY_PROB",
+    "DEFAULT_UNLISTED_EM_GM_PROB",
+    "DEFAULT_LISTED_GM_PROB",
     "parse_pretipoff_injury_reports",
     "calibrate_injury_status_probs",
+    "calibrate_pretipoff_play_tables",
     "build_pretipoff_team_roster_strength",
     "EMPIRICAL_SPM_SPECS",
     "TeamRatingConfig",

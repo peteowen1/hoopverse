@@ -668,3 +668,67 @@ def test_playoff_series_bo7_with_pregame1_injuries() -> None:
     p_o = price_playoff_series_bo7("BOS", "DEN", higher_net_slow=4.0, lower_net_slow=4.0, higher_inj_core=star_out["inj_core"], lower_inj_core=healthy["inj_core"])
     assert p_o["p_higher_series"] < p_h["p_higher_series"] - 0.04
 
+
+def test_v94_pretipoff_roster_parity_and_unclipped_alt_ladders() -> None:
+    """Regression tests for v9.4 T-60m pre-tipoff roster & alt-line ladder fixes:
+    1. Healthy unlisted starters MUST NOT register as missing (`p_miss > 0.05` bug).
+    2. Listed OUT star registers positive VORP-scaled missing impact & drops active_xrapm_net.
+    3. `build_alt_line_ladder` does not hard-clamp longshot tail probabilities at 0.01.
+    """
+    from hoop_py import build_alt_line_ladder, build_pretipoff_team_roster_strength
+
+    # 1. Synthetic 6-game sequence for BOS with 6 rotation players (+1 star, 5 role players)
+    pb_rows, xr_rows, imp_rows = [], [], []
+    dates = ["2025-11-01", "2025-11-03", "2025-11-05", "2025-11-07", "2025-11-09", "2025-11-11"]
+    for gi, gd in enumerate(dates, 1):
+        gid = f"T60G{gi}"
+        for pi in range(6):
+            aid = f"P{pi}"
+            nm = "Super Star" if pi == 0 else f"Role Guy {pi}"
+            pb_rows.append({
+                "game_id": gid, "season": 2026, "season_type": 2, "game_date": gd,
+                "athlete_id": aid, "athlete_display_name": nm,
+                "athlete_position_abbreviation": "G" if pi < 3 else "F",
+                "team_abbreviation": "BOS", "opponent_team_abbreviation": "NY", "home_away": "home",
+                "starter": pi < 5, "did_not_play": False, "reason": "",
+                "minutes": 36.0 if pi == 0 else 28.0,
+                "points": 28.0 if pi == 0 else 12.0, "rebounds": 6.0, "assists": 5.0,
+            })
+            xr_rows.append({
+                "game_id": gid, "athlete_id": aid,
+                "xrapm_off": 5.0 if pi == 0 else 0.5,
+                "xrapm_def": 2.0 if pi == 0 else 0.0,
+                "xrapm_net": 7.0 if pi == 0 else 0.5,
+            })
+            imp_rows.append({"game_id": gid, "athlete_id": aid, "hoop_impact": 6.0 if pi == 0 else -1.0})
+    pb_df = pd.DataFrame(pb_rows)
+    xr_df = pd.DataFrame(xr_rows)
+    imp_df = pd.DataFrame(imp_rows)
+
+    # Game 5: everyone healthy & unlisted -> missing impact/xRAPM MUST be exact 0.0!
+    # Game 6: Super Star listed OUT -> missing impact & star impact > 0 and active_xrapm_net drops sharply!
+    inj_df = pd.DataFrame([{
+        "gdate": pd.Timestamp("2025-11-11"), "team_abbr": "BOS", "pname_norm": "super star",
+        "status_upper": "OUT", "p_play": 0.0014,
+    }])
+    rost, xr = build_pretipoff_team_roster_strength(pb_df, xr_df, inj_df, player_impact=imp_df, league="nba")
+    r5 = rost[rost["game_id"] == "T60G5"].iloc[0]
+    r6 = rost[rost["game_id"] == "T60G6"].iloc[0]
+    x5 = xr[xr["game_id"] == "T60G5"].iloc[0]
+    x6 = xr[xr["game_id"] == "T60G6"].iloc[0]
+
+    assert float(r5["missing_team_impact"]) == 0.0
+    assert float(r5["missing_rotation_min"]) == 0.0
+    assert float(x5["missing_xrapm_net"]) == 0.0
+    # Active roster impact is on 1-player scale (~0..2), NOT 5x inflated (~10+)
+    assert -5.0 <= float(r5["active_roster_impact"]) <= 5.0
+    # Listed OUT star registers VORP-scaled missing impact (> 8.0 since 6.0 - (-11.99) = 17.99 * 36/48!)
+    assert float(r6["missing_team_impact"]) > 8.0
+    assert float(x6["missing_xrapm_net"]) > 3.0
+    assert float(x6["active_xrapm_net"]) < float(x5["active_xrapm_net"]) - 3.0
+
+    # 2. Alt-line ladder must allow longshot tail probabilities < 0.01 (not hard-clamped to 0.01!)
+    lad_low = build_alt_line_ladder(10.0, 4.5, prop="points", dist="normal_gamma")
+    assert lad_low["35+"] < 0.005
+    assert lad_low["10+"] > lad_low["15+"] > lad_low["20+"] > lad_low["25+"] > lad_low["30+"] > lad_low["35+"]
+

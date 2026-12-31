@@ -33,6 +33,7 @@ from hoop_py import (
     build_player_bio_table,
     build_pretipoff_team_roster_strength,
     calibrate_injury_status_probs,
+    calibrate_pretipoff_play_tables,
     calibration_diagnostics,
     compute_per_game_pbp_epv,
     evaluate_milestones_oos,
@@ -176,8 +177,9 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
         pb19 = pb[pb["season"] >= 2019].copy()
         tb19 = tb[tb["season"] >= 2019].copy()
         sc19 = sc[sc["season"] >= 2019].copy()
+        play_tbls = calibrate_pretipoff_play_tables(pretip_60, pb, schedule=sc, train_max_season=train_max_szn, league="nba")
         r_t60, xr_t60 = build_pretipoff_team_roster_strength(
-            pb19, xrapm, pretip_60, player_impact=p_imp, schedule=sc19, league="nba", unlisted_p_play=unlisted_p,
+            pb19, xrapm, pretip_60, player_impact=p_imp, schedule=sc19, league="nba", play_tables=play_tbls,
         )
         mdf_t60 = build_nba_match_features(tb19, schedule=sc19, league="nba", team_ratings=tr, team_roster=r_t60, team_xrapm=xr_t60, referee_games=game_refs)
         mm_t60 = fit_nba_match_model(mdf_t60, train_max_season=train_max_szn, train_min_season=2020)

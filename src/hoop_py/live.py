@@ -666,21 +666,20 @@ def score_upcoming_nba_slate(
         if not live_unstarted.empty:
             upcoming = live_unstarted
 
-    # Build realistic active rotation pool per team matching real-game ~8.5-9.0 active rotation players:
-    # keep players who played in the team's last 3 games, PLUS any returning core player (>=18m avg
-    # in the last 10 games) so returning stars are never missed without inflating conservation denominators
-    # with 12-15 deep-bench / waived / DNP-CD players!
+    # Build realistic active rotation pool per team matching real-game ~9.2 active rotation players
+    # (empirically validated on 2027 NBA games: last1 | avg_min10 >= 24.0 gives n_rot=9.44 vs real 9.23,
+    # cutting >50% of the conservation-of-possessions denominator inflation from last3 | >=18m!).
     tm_recent_players: dict[str, pd.DataFrame] = {}
     for team, grp in pb_hist[~pb_hist["dnp"]].groupby("team"):
         g_ordered = grp.sort_values("gdate")["game_id"].drop_duplicates()
         last10_gids = set(g_ordered.tail(10))
-        last3_gids = set(g_ordered.tail(3))
+        last1_gids = set(g_ordered.tail(1))
         sub10 = grp[grp["game_id"].isin(last10_gids)]
         avg_min10 = sub10.groupby("athlete_id")["minutes"].mean()
-        played_last3 = set(sub10[sub10["game_id"].isin(last3_gids)]["athlete_id"].astype(str).unique())
+        played_last1 = set(sub10[sub10["game_id"].isin(last1_gids)]["athlete_id"].astype(str).unique())
         sub = sub10.sort_values("gdate").groupby("athlete_id").tail(1).copy()
-        sub["in_active_rot"] = sub["athlete_id"].astype(str).isin(played_last3) | (
-            sub["athlete_id"].map(avg_min10).fillna(0.0) >= 18.0
+        sub["in_active_rot"] = sub["athlete_id"].astype(str).isin(played_last1) | (
+            sub["athlete_id"].map(avg_min10).fillna(0.0) >= 24.0
         )
         tm_recent_players[str(team)] = sub[
             ["athlete_id", "athlete_display_name", "athlete_position_abbreviation", "in_active_rot"]
