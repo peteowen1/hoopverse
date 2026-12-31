@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import gamma as gamma_dist, nbinom, norm
+from scipy.stats import gamma as gamma_dist, nbinom, norm, rankdata
 
 from .evaluation import binary_logloss, calibration_diagnostics
 from .player_props import NBAPropModels, predict_over_prob_vec
@@ -145,11 +145,12 @@ def fit_prop_copula_model(
     tr = feat_df[msk].copy()
     pf = prop_models.predict_frame(tr)
 
-    # Standardized residuals (using rank-normal Van der Waerden scores for exact Gaussian Copula)
+    # Standardized residuals mapped via Van der Waerden rank-normal scores for exact Gaussian Copula
     res_cols = []
     for sp in COPULA_STATS:
         r_raw = (tr[sp].to_numpy(float) - pf[f"pred_{sp}"].to_numpy(float)) / np.maximum(0.4, pf[f"pred_{sp}_sd"].to_numpy(float))
-        res_cols.append(r_raw)
+        u_rank = (rankdata(r_raw) - 0.5) / max(1, len(r_raw))
+        res_cols.append(norm.ppf(np.clip(u_rank, 1e-5, 1.0 - 1e-5)))
     R = np.column_stack(res_cols)
     global_corr, global_chol = _ensure_pd_corr(np.corrcoef(R, rowvar=False))
 
@@ -236,5 +237,6 @@ def build_alt_line_ladder(
         lines,
         dist=dist,
         nb_r=nb_r,
+        clip_bounds=(1e-4, 1.0 - 1e-4),
     )
     return {f"{int(ln + 0.5)}+": round(float(p), 4) for ln, p in zip(lines, probs)}
