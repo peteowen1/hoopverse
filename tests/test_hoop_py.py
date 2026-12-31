@@ -732,3 +732,84 @@ def test_v94_pretipoff_roster_parity_and_unclipped_alt_ladders() -> None:
     assert lad_low["35+"] < 0.005
     assert lad_low["10+"] > lad_low["15+"] > lad_low["20+"] > lad_low["25+"] > lad_low["30+"] > lad_low["35+"]
 
+
+def test_v95_season_boundary_roster_fix_wnba_alpha_and_causal_centering() -> None:
+    """Regression tests for v9.5:
+    1. injuries.py: prior-season April tanking players MUST NOT pollute Games 2+ of the new season,
+       while Game 1 still retains prior-season carryover.
+    2. LEAGUE_CONFIG sets empirically tuned alpha_margin (60.0 NBA, 450.0 WNBA).
+    3. compute_causal_prop_centering_factors is strictly causal (< gdate): mutating day d actuals
+       MUST NOT change day d's factor.
+    """
+    from hoop_py import (
+        LEAGUE_CONFIG,
+        apply_prop_centering_factors,
+        build_pretipoff_team_roster_strength,
+        compute_causal_prop_centering_factors,
+    )
+
+    assert LEAGUE_CONFIG["nba"]["alpha_margin"] == 60.0
+    assert LEAGUE_CONFIG["wnba"]["alpha_margin"] == 450.0
+
+    # 1. April 2026 tanker plays for MEM; Oct 2026 new starters play Game 1 (G_NEW1) and Game 2 (G_NEW2)
+    pb_rows, xr_rows, imp_rows = [], [], []
+    # 2 prior-season games with Tanker (negative xRAPM -5.0)
+    for gi, gd in enumerate(["2026-04-10", "2026-04-12"], 1):
+        for pi in range(5):
+            aid = f"TANK{pi}"
+            pb_rows.append({
+                "game_id": f"OLD{gi}", "season": 2026, "season_type": 2, "game_date": gd,
+                "athlete_id": aid, "athlete_display_name": f"Tanker {pi}",
+                "athlete_position_abbreviation": "F",
+                "team_abbreviation": "MEM", "opponent_team_abbreviation": "GS", "home_away": "home",
+                "starter": True, "did_not_play": False, "reason": "",
+                "minutes": 30.0, "points": 8.0, "rebounds": 4.0, "assists": 2.0,
+            })
+            xr_rows.append({"game_id": f"OLD{gi}", "athlete_id": aid, "xrapm_off": -2.5, "xrapm_def": -2.5, "xrapm_net": -5.0})
+            imp_rows.append({"game_id": f"OLD{gi}", "athlete_id": aid, "hoop_impact": -6.0})
+    # 2 new-season games with Real Starter (+4.0 xRAPM)
+    for gi, gd in enumerate(["2026-10-21", "2026-10-23"], 1):
+        for pi in range(5):
+            aid = f"REAL{pi}"
+            pb_rows.append({
+                "game_id": f"NEW{gi}", "season": 2027, "season_type": 2, "game_date": gd,
+                "athlete_id": aid, "athlete_display_name": f"Real {pi}",
+                "athlete_position_abbreviation": "G",
+                "team_abbreviation": "MEM", "opponent_team_abbreviation": "GS", "home_away": "away",
+                "starter": True, "did_not_play": False, "reason": "",
+                "minutes": 30.0, "points": 18.0, "rebounds": 5.0, "assists": 4.0,
+            })
+            xr_rows.append({"game_id": f"NEW{gi}", "athlete_id": aid, "xrapm_off": 2.0, "xrapm_def": 2.0, "xrapm_net": 4.0})
+            imp_rows.append({"game_id": f"NEW{gi}", "athlete_id": aid, "hoop_impact": 3.0})
+
+    inj_empty = pd.DataFrame(columns=["gdate", "team_abbr", "pname_norm", "status_upper", "p_play"])
+    _, xr = build_pretipoff_team_roster_strength(
+        pd.DataFrame(pb_rows), pd.DataFrame(xr_rows), inj_empty, player_impact=pd.DataFrame(imp_rows), league="nba",
+    )
+    # Game 1 retains prior-season carryover (non-zero active xRAPM from TANK players)
+    assert float(xr[xr["game_id"] == "NEW1"]["active_xrapm_net"].iloc[0]) < -5.0
+    # Game 2 MUST exclude prior-season TANK players completely and reflect only REAL (+4.0 * 5 = +20.0)!
+    assert float(xr[xr["game_id"] == "NEW2"]["active_xrapm_net"].iloc[0]) > 15.0
+
+    # 2. Strictly causal trailing 60-day multiplicative centering test
+    dates = pd.date_range("2026-10-20", periods=40, freq="D")
+    hist = pd.DataFrame({
+        "gdate": np.repeat(dates, 20),
+        "points": np.full(800, 12.0),
+        "rebounds": np.full(800, 4.0),
+    })
+    preds = pd.DataFrame({
+        "pred_points": np.full(800, 13.0),
+        "pred_rebounds": np.full(800, 4.4),
+    })
+    f1 = compute_causal_prop_centering_factors(hist, preds, props=("points", "rebounds"), win_days=60, k_prior=200.0)
+    hist_mut = hist.copy()
+    last_d = dates[-1]
+    hist_mut.loc[hist_mut["gdate"] == last_d, "points"] = 999.0
+    f2 = compute_causal_prop_centering_factors(hist_mut, preds, props=("points", "rebounds"), win_days=60, k_prior=200.0)
+    assert abs(f1["points"][last_d] - f2["points"][last_d]) < 1e-12
+    assert f1["points"][last_d] < 1.0  # pred 13.0 > actual 12.0 -> scale < 1.0
+    assert f1["points"]["__latest__"] < f2["points"]["__latest__"]  # future __latest__ reflects mutated last_d
+    adj = apply_prop_centering_factors(preds.iloc[[-1]], f1, use_latest=True)
+    assert float(adj["pred_points"].iloc[0]) < 13.0
+

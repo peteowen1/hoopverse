@@ -21,6 +21,8 @@ from scipy.stats import norm
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from hoop_py import (
+    DEFAULT_CENTERED_PROPS,
+    apply_prop_centering_factors,
     build_causal_hustle_ratings,
     build_causal_nba_player_features,
     build_causal_pbp_epv_player_ratings,
@@ -35,6 +37,7 @@ from hoop_py import (
     calibrate_injury_status_probs,
     calibrate_pretipoff_play_tables,
     calibration_diagnostics,
+    compute_causal_prop_centering_factors,
     compute_per_game_pbp_epv,
     evaluate_milestones_oos,
     evaluate_nba_player_props_oos,
@@ -156,11 +159,12 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
     xrapm = build_causal_xrapm_ratings(stints, pb, player_impact=p_imp, pbp_epv_ratings=c_epv, schedule=sc, league=league)
     xr_rost = build_causal_team_xrapm_roster(pb, xrapm, pbp_epv_df=c_epv, schedule=sc, league=league)
 
+    alpha_m = float(lcfg["alpha_margin"])
     mdf = build_nba_match_features(tb, schedule=sc, league=league, team_ratings=tr, team_roster=rost, team_xrapm=xr_rost, referee_games=game_refs)
-    mm = fit_nba_match_model(mdf, train_max_season=train_max_szn, train_min_season=train_min_szn)
+    mm = fit_nba_match_model(mdf, train_max_season=train_max_szn, train_min_season=train_min_szn, alpha_margin=alpha_m)
     sc_r = _offline_spread_check(mdf, mm, league, test_min_szn)
     print(
-        f"Match v9.0 [T-0m Active, n={sc_r['n']:4d}] WinLL={sc_r['ll_mod']:.5f} vs Mkt={sc_r['ll_mkt']:.5f} "
+        f"Match v9.5 [T-0m Active, alpha_m={alpha_m:.0f}, n={sc_r['n']:4d}] WinLL={sc_r['ll_mod']:.5f} vs Mkt={sc_r['ll_mkt']:.5f} "
         f"(gap {sc_r['ll_gap']:+.5f}, p={sc_r['p_val']:.4f}, 95% CI [{sc_r['ci_lo']:+.5f}, {sc_r['ci_hi']:+.5f}], slope={sc_r['slope']:.3f}, ECE={sc_r['ece']:.4f}) | "
         f"MgnMAE={sc_r['mae_mod']:.3f} vs {sc_r['mae_mkt']:.3f} | TotMAE={sc_r['tot_mae']:.3f} TotRMSE={sc_r['tot_rmse']:.3f} Bias={sc_r['tot_bias']:+.2f} | Corr={sc_r['corr']:.4f}"
     )
@@ -190,7 +194,7 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
             f"MgnMAE={sc_t60['mae_mod']:.3f} vs {sc_t60['mae_mkt']:.3f} | TotMAE={sc_t60['tot_mae']:.3f} TotRMSE={sc_t60['tot_rmse']:.3f} | Corr={sc_t60['corr']:.4f}"
         )
 
-    mp_oof = generate_oof_match_predictions(mdf[mdf["season"] >= train_min_szn - 1])
+    mp_oof = generate_oof_match_predictions(mdf[mdf["season"] >= train_min_szn - 1], alpha_margin=alpha_m)
     pb_p = pb[pb["season"] >= 2018].copy()
     sc_p = sc[sc["season"] >= 2018].copy()
     rot_cut = float(lcfg["min_rotation_cut"])
@@ -211,8 +215,20 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
 
     pm_p = fit_nba_player_prop_models(feat, train_max_season=train_max_szn, train_min_season=2019, mode="pre_lineup", min_rotation_cut=rot_cut)
     ev_p = evaluate_nba_player_props_oos(pm_p, feat, test_min_season=test_min_szn, min_rotation_cut=rot_cut)
-    print(f"\n--- {league.upper()} Player Props v9.0 (Pre-Lineup T-24h) ---")
+    print(f"\n--- {league.upper()} Player Props v9.5 (Pre-Lineup T-24h, raw) ---")
     print(ev_p[["prop", "n", "mae_model", "mae_base", "delta_mae", "dist", "ou_ll", "ou_ece"]].to_string(index=False))
+
+    if league == "nba":
+        te_p = feat[(feat["season"] >= test_min_szn) & (feat["n_prev_games"] >= 5) & (feat["min_ewma_slow"] >= rot_cut)].copy()
+        pf_p = pm_p.predict_frame(te_p)
+        c_fac = compute_causal_prop_centering_factors(te_p, pf_p, props=DEFAULT_CENTERED_PROPS, win_days=60, k_prior=400.0)
+        pf_c = apply_prop_centering_factors(pf_p, c_fac, gdates=te_p["gdate"])
+        print("\n--- NBA Player Props v9.5 (Pre-Lineup T-24h + Causal 60d Multiplicative Centering) ---")
+        for sp_c in DEFAULT_CENTERED_PROPS:
+            yv = te_p[sp_c].to_numpy(float)
+            mr = pf_p[f"pred_{sp_c}"].to_numpy(float)
+            mc = pf_c[f"pred_{sp_c}"].to_numpy(float)
+            print(f"  {sp_c:9s}: raw MAE={np.mean(np.abs(yv-mr)):.4f} (bias={(mr-yv).mean():+.3f}) -> c60 MAE={np.mean(np.abs(yv-mc)):.4f} (bias={(mc-yv).mean():+.3f}) | latest_scale={c_fac[sp_c]['__latest__']:.4f}")
 
     if league == "nba" and pretip_60 is not None:
         feat_t60 = build_causal_nba_player_features(

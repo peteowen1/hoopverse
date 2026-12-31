@@ -1472,3 +1472,111 @@ def evaluate_nba_player_props_oos(
             "ou_ece": round(ece_v2, 4),
         })
     return pd.DataFrame(rows)
+
+
+DEFAULT_CENTERED_PROPS: tuple[str, ...] = ("points", "rebounds", "fg3m", "pra")
+
+
+def compute_causal_prop_centering_factors(
+    hist_df: pd.DataFrame,
+    pred_hist_df: pd.DataFrame,
+    *,
+    props: tuple[str, ...] = DEFAULT_CENTERED_PROPS,
+    win_days: int = 60,
+    k_prior: float = 400.0,
+    min_clip: float = 0.90,
+    max_clip: float = 1.10,
+) -> dict[str, dict[Any, float]]:
+    """Compute strictly causal (< gdate) trailing multiplicative centering ratios per date & prop.
+
+    For each date ``d``, uses strictly prior dates in ``[d - win_days, d)`` out-of-sample rows:
+        ratio(d) = clip((sum(y) + k_prior * mu0) / (sum(pred) + k_prior * mu0), min_clip, max_clip)
+    where ``mu0`` is the trailing/prior mean actual stat. Eliminates macro rotation-depth and
+    scoring-regime drift (panna-style trailing centering) without touching relative rankings.
+    Also stores ``"__latest__"`` with the post-last-date ratio for scoring future live slates.
+    """
+    if hist_df.empty or pred_hist_df.empty:
+        return {}
+    gdates = pd.to_datetime(hist_df["gdate"]).dt.normalize()
+    factors: dict[str, dict[Any, float]] = {}
+    for prop in props:
+        pcol = f"pred_{prop}"
+        if prop not in hist_df.columns or pcol not in pred_hist_df.columns:
+            continue
+        tmp = pd.DataFrame({
+            "gdate": gdates.to_numpy(),
+            "y": pd.to_numeric(hist_df[prop], errors="coerce").to_numpy(dtype=np.float64),
+            "p": pd.to_numeric(pred_hist_df[pcol], errors="coerce").to_numpy(dtype=np.float64),
+        })
+        tmp = tmp[np.isfinite(tmp["y"]) & np.isfinite(tmp["p"])]
+        if tmp.empty:
+            continue
+        daily = (
+            tmp.groupby("gdate", as_index=False)
+            .agg(sy=("y", "sum"), sp=("p", "sum"), c=("y", "count"))
+            .sort_values("gdate")
+            .reset_index(drop=True)
+        )
+        days = daily["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+        sy = daily["sy"].to_numpy(dtype=np.float64)
+        sp = daily["sp"].to_numpy(dtype=np.float64)
+        cc = daily["c"].to_numpy(dtype=np.float64)
+
+        dmap: dict[Any, float] = {}
+        left = 0
+        rsy = rsp = 0.0
+        cum_sy = cum_cc = 0.0
+        for i in range(len(days)):
+            while left < i and (days[i] - days[left]) > win_days:
+                rsy -= sy[left]
+                rsp -= sp[left]
+                left += 1
+            if cum_cc <= 0.0:
+                dmap[daily["gdate"].iloc[i]] = 1.0
+            else:
+                # Strictly causal (< day i) prior mean for Empirical-Bayes shrinkage
+                mu0_i = max(0.5, cum_sy / cum_cc)
+                num = rsy + k_prior * mu0_i
+                den = rsp + k_prior * mu0_i
+                dmap[daily["gdate"].iloc[i]] = float(np.clip(num / max(1e-6, den), min_clip, max_clip))
+            rsy += sy[i]
+            rsp += sp[i]
+            cum_sy += sy[i]
+            cum_cc += cc[i]
+
+        # Post-last-date ratio for scoring strictly future live slates (includes full trailing window)
+        last_day = int(days[-1])
+        while left < len(days) and (last_day - days[left]) >= win_days:
+            rsy -= sy[left]
+            rsp -= sp[left]
+            left += 1
+        mu0_last = max(0.5, cum_sy / max(1.0, cum_cc))
+        dmap["__latest__"] = float(np.clip((rsy + k_prior * mu0_last) / max(1e-6, rsp + k_prior * mu0_last), min_clip, max_clip))
+        factors[prop] = dmap
+    return factors
+
+
+def apply_prop_centering_factors(
+    pred_df: pd.DataFrame,
+    factors: dict[str, dict[Any, float]],
+    *,
+    gdates: pd.Series | None = None,
+    use_latest: bool = False,
+) -> pd.DataFrame:
+    """Apply strictly causal multiplicative centering ratios to ``pred_<prop>`` columns."""
+    out = pred_df.copy()
+    if not factors:
+        return out
+    gd_norm = pd.to_datetime(gdates).dt.normalize() if gdates is not None else None
+    for prop, dmap in factors.items():
+        pcol = f"pred_{prop}"
+        if pcol not in out.columns or not dmap:
+            continue
+        if use_latest or gd_norm is None:
+            sc = float(dmap.get("__latest__", 1.0))
+            out[pcol] = np.maximum(0.05, out[pcol].to_numpy(dtype=np.float64) * sc)
+        else:
+            fallback = float(dmap.get("__latest__", 1.0))
+            sc_vec = gd_norm.map(lambda d: dmap.get(d, fallback)).to_numpy(dtype=np.float64)
+            out[pcol] = np.maximum(0.05, out[pcol].to_numpy(dtype=np.float64) * sc_vec)
+    return out
