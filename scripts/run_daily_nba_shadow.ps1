@@ -5,7 +5,7 @@
 # check $LASTEXITCODE explicitly after each Python invocation.
 $ErrorActionPreference = "Continue"
 
-$repoDir = "C:\dev\hoopverse"
+$repoDir = Split-Path -Parent $PSScriptRoot
 $logDir = "C:\dev\local_odds_cache\nba\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stamp = Get-Date -Format "yyyy-MM-dd_HHmm"

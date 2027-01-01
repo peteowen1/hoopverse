@@ -69,19 +69,32 @@ XPTS_GEO_FEATS: tuple[str, ...] = (
 )
 
 # 100% strictly pre-event, player/team-agnostic possession state features for epv_geo
+# (Replaces broken 91.9%-NaN/post-event raw ``in_penalty`` / ``team_fouls_q`` with strictly
+# pre-event bonus & smooth Poisson reach-bonus features; Track A excludes noisy on-court foul load.)
 EPV_GEO_FEATS: tuple[str, ...] = (
     "poss_start_code",
     "is_second_chance_possession",
     "chance_num",
     "sec_into_poss",
-    "in_penalty",
-    "team_fouls_q",
+    "def_in_bonus_pre",
+    "off_in_bonus_pre",
+    "def_tf_pre",
+    "def_ftb_pre",
+    "def_p_reach_bonus",
+    "def_bonus_time_rem",
+    "def_exp_bonus_time",
     "period_num",
     "sec_rem_period",
     "is_ot",
     "pre_margin_off",
     "is_home_off",
     "is_ato",
+)
+
+# Optional Track B causal pre-game team strength controls (never used in canonical Track A epv_geo)
+EPV_TRACK_B_TEAM_FEATS: tuple[str, ...] = (
+    "off_ortg",
+    "def_drtg",
 )
 
 
@@ -118,6 +131,42 @@ class ShotDualTrackModel:
         return p_full, p_full * pts_att
 
 
+def _attach_epv_team_strength(
+    pbp_df: pd.DataFrame,
+    team_ratings: pd.DataFrame | None,
+    *,
+    league: str = "nba",
+) -> pd.DataFrame:
+    """Attach strictly causal pre-game ``off_ortg`` / ``def_drtg`` for optional Track B EPV."""
+    prior_ortg = float(get_league_config(league)["prior_ortg"])
+    out = pbp_df
+    if "off_ortg" in out.columns and "def_drtg" in out.columns and team_ratings is None:
+        return out
+    out = pbp_df.copy()
+    if team_ratings is None or team_ratings.empty:
+        if "off_ortg" not in out.columns:
+            out["off_ortg"] = prior_ortg
+        if "def_drtg" not in out.columns:
+            out["def_drtg"] = prior_ortg
+        return out
+
+    tr = team_ratings[["game_id", "team", "ortg_slow", "drtg_slow"]].drop_duplicates(["game_id", "team"])
+    g_tr = tr["game_id"].astype(str)
+    t_tr = tr["team"].astype(str)
+    ortg_map = dict(zip(zip(g_tr, t_tr), pd.to_numeric(tr["ortg_slow"], errors="coerce")))
+    drtg_map = dict(zip(zip(g_tr, t_tr), pd.to_numeric(tr["drtg_slow"], errors="coerce")))
+
+    is_ho = out["is_home_off"].to_numpy() > 0.5
+    off_tm = np.where(is_ho, out["home_team"].astype(str).to_numpy(), out["away_team"].astype(str).to_numpy())
+    def_tm = np.where(is_ho, out["away_team"].astype(str).to_numpy(), out["home_team"].astype(str).to_numpy())
+    gids = out["game_id"].astype(str).to_numpy()
+    o_vals = np.array([ortg_map.get((g, t), np.nan) for g, t in zip(gids, off_tm)], dtype=np.float64)
+    d_vals = np.array([drtg_map.get((g, t), np.nan) for g, t in zip(gids, def_tm)], dtype=np.float64)
+    out["off_ortg"] = np.where(np.isfinite(o_vals), o_vals, prior_ortg)
+    out["def_drtg"] = np.where(np.isfinite(d_vals), d_vals, prior_ortg)
+    return out
+
+
 @dataclass
 class EPVModel:
     league: str
@@ -125,9 +174,21 @@ class EPVModel:
     base_poss_epv: float
     second_chance_epv: float
     live_tov_trans_bonus: float
+    feature_cols: tuple[str, ...] = EPV_GEO_FEATS
+    uses_team_strength: bool = False
 
-    def predict_epv(self, pbp_df: pd.DataFrame) -> np.ndarray:
-        X = pbp_df[list(EPV_GEO_FEATS)].to_numpy(dtype=np.float64)
+    def predict_epv(
+        self,
+        pbp_df: pd.DataFrame,
+        *,
+        team_ratings: pd.DataFrame | None = None,
+    ) -> np.ndarray:
+        df_use = (
+            _attach_epv_team_strength(pbp_df, team_ratings, league=self.league)
+            if self.uses_team_strength
+            else pbp_df
+        )
+        X = df_use[list(self.feature_cols)].to_numpy(dtype=np.float64)
         return np.clip(self.model.predict(X), 0.10, 2.20)
 
 
@@ -421,14 +482,25 @@ def fit_epv_model(
     *,
     league: str = "nba",
     train_max_season: int = 2025,
+    team_ratings: pd.DataFrame | None = None,
 ) -> EPVModel:
-    """Fit strictly player/team-agnostic Expected Possession Value (``epv_geo``) model <= train_max_season."""
-    # Train on valid active possession plays (exclude neutral jumpballs/subs with missing possession_number)
-    pnum = pd.to_numeric(pbp_df["possession_number"], errors="coerce").fillna(-1).to_numpy()
-    valid_m = (pnum > 0) & (pbp_df["home_poss_sign"].to_numpy() != 0.0) & (pbp_df["season"].to_numpy() <= train_max_season)
-    tr = pbp_df[valid_m]
+    """Fit Expected Possession Value model <= train_max_season.
 
-    X_tr = tr[list(EPV_GEO_FEATS)].to_numpy(dtype=np.float64)
+    Defaults to canonical Track A (``epv_geo``, strictly player/team-agnostic using clean
+    pre-event bonus & smooth Poisson reach-bonus features, free of noisy on-court foul load).
+    Pass causal ``team_ratings`` to fit optional Track B EPV controlling for pre-game
+    ``off_ortg`` / ``def_drtg``.
+    """
+    use_team = team_ratings is not None and not team_ratings.empty
+    df_fit = _attach_epv_team_strength(pbp_df, team_ratings, league=league) if use_team else pbp_df
+    feat_cols: tuple[str, ...] = (EPV_GEO_FEATS + EPV_TRACK_B_TEAM_FEATS) if use_team else EPV_GEO_FEATS
+
+    # Train on valid active possession plays (exclude neutral jumpballs/subs with missing possession_number)
+    pnum = pd.to_numeric(df_fit["possession_number"], errors="coerce").fillna(-1).to_numpy()
+    valid_m = (pnum > 0) & (df_fit["home_poss_sign"].to_numpy() != 0.0) & (df_fit["season"].to_numpy() <= train_max_season)
+    tr = df_fit[valid_m]
+
+    X_tr = tr[list(feat_cols)].to_numpy(dtype=np.float64)
     y_tr = tr["poss_pts_remaining"].to_numpy(dtype=np.float64)
 
     mdl = lgb.LGBMRegressor(
@@ -463,6 +535,8 @@ def fit_epv_model(
         base_poss_epv=base_epv,
         second_chance_epv=sc_epv,
         live_tov_trans_bonus=trans_bonus,
+        feature_cols=feat_cols,
+        uses_team_strength=use_team,
     )
 
 
@@ -472,15 +546,16 @@ def evaluate_epv_oos(
     *,
     test_min_season: int = 2026,
     test_max_season: int | None = None,
+    team_ratings: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Evaluate ``epv_geo`` strictly out-of-sample (RMSE, MAE, R2, and calibration by start type)."""
+    """Evaluate ``epv_geo`` (or Track B EPV) strictly out-of-sample (RMSE, MAE, and calibration)."""
     pnum = pd.to_numeric(pbp_df["possession_number"], errors="coerce").fillna(-1).to_numpy()
     msk = (pnum > 0) & (pbp_df["home_poss_sign"].to_numpy() != 0.0) & (pbp_df["season"].to_numpy() >= test_min_season)
     if test_max_season is not None:
         msk &= pbp_df["season"].to_numpy() <= test_max_season
     te = pbp_df[msk]
     y = te["poss_pts_remaining"].to_numpy(dtype=np.float64)
-    pred = epv_model.predict_epv(te)
+    pred = epv_model.predict_epv(te, team_ratings=team_ratings)
     base_pred = np.full_like(y, epv_model.base_poss_epv)
     rmse_m = float(np.sqrt(np.mean((y - pred) ** 2)))
     rmse_b = float(np.sqrt(np.mean((y - base_pred) ** 2)))
