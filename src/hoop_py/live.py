@@ -31,6 +31,9 @@ import requests
 from .constants import NBA_30, clean_player_box, normalize_team_abbr
 from .injuries import DEFAULT_STATUS_PLAY_PROB, _norm_report_name
 from .match_model import (
+    DEFAULT_HONEST_T60_MIN_SEASON,
+    DEFAULT_SPREAD_CAL_SCALE,
+    DEFAULT_TOTAL_CAL_SCALE,
     NBAMatchModel,
     build_nba_match_features,
     fit_nba_match_model,
@@ -575,6 +578,7 @@ def score_upcoming_nba_slate(
     match_model: NBAMatchModel | None = None,
     prop_models: NBAPropModels | None = None,
     use_v7_stack: bool = False,
+    honest_t60_match: bool = True,
 ) -> dict[str, Any]:
     """Score upcoming NBA matches and rotation player props with exact train/serve parity.
 
@@ -587,7 +591,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
+            "model_version": "v9.6" if use_v7_stack else "v9.6_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -639,7 +643,7 @@ def score_upcoming_nba_slate(
     if upcoming.empty:
         return {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
+            "model_version": "v9.6" if use_v7_stack else "v9.6_fast",
             "mode": mode,
             "oos_proven": False,
             "n_matches": 0,
@@ -854,11 +858,69 @@ def score_upcoming_nba_slate(
 
     max_hist_szn = int(mdf_hist["season"].max())
     min_fit_szn = max(2017, max_hist_szn - 9)
-    mm = (
-        match_model
-        if match_model is not None
-        else fit_nba_match_model(mdf_hist, train_max_season=max_hist_szn, train_min_season=min_fit_szn)
-    )
+    used_t60_match = False
+    if match_model is not None:
+        mm = match_model
+    else:
+        mm = None
+        if use_v7_stack and honest_t60_match and xrapm_all is not None:
+            try:
+                from .ingest import load_nba_injury_reports
+                from .injuries import (
+                    build_pretipoff_team_roster_strength,
+                    calibrate_pretipoff_play_tables,
+                    parse_pretipoff_injury_reports,
+                )
+                inj_raw = load_nba_injury_reports()
+                if not inj_raw.empty:
+                    pretip_60 = parse_pretipoff_injury_reports(inj_raw, lead_minutes=60, league="nba")
+                    if not pretip_60.empty:
+                        # Append live upcoming injury rows so train/serve T-60m roster strength is 100% aligned
+                        live_inj_rows = [
+                            {
+                                "gdate": pd.Timestamp(um["game_date"]).normalize(),
+                                "team_abbr": ta,
+                                "pname_norm": pnorm,
+                                "status_upper": inj_status_by_tn.get((ta, pnorm), "OUT"),
+                                "p_play": float(inj_pplay_by_tn.get((ta, pnorm), 0.002)),
+                            }
+                            for um in up_meta.values()
+                            for (ta, pnorm) in inj_pplay_by_tn
+                            if ta in (um["home_team"], um["away_team"])
+                        ]
+                        pretip_aug = (
+                            pd.concat([pretip_60, pd.DataFrame(live_inj_rows)], ignore_index=True)
+                            if live_inj_rows
+                            else pretip_60
+                        )
+                        pb19 = pb_aug_1[pb_aug_1["season"] >= 2019].copy()
+                        tb19 = tb_aug_1[tb_aug_1["season"] >= 2019].copy()
+                        sc19 = sc_base[sc_base["season"] >= 2019].copy() if not sc_base.empty else sc_base
+                        play_tbls = calibrate_pretipoff_play_tables(
+                            pretip_60, pb_base, schedule=sc_base, train_max_season=max_hist_szn, league="nba",
+                        )
+                        r_t60, xr_t60 = build_pretipoff_team_roster_strength(
+                            pb19, xrapm_all, pretip_aug, player_impact=p_imp_all, schedule=sc19,
+                            league="nba", play_tables=play_tbls,
+                        )
+                        mdf_t60 = build_nba_match_features(
+                            tb19, schedule=sc19, league="nba", team_ratings=tr_all,
+                            team_roster=r_t60, team_xrapm=xr_t60, referee_games=ref_games_all,
+                        )
+                        mdf_t60_hist = mdf_t60[~mdf_t60["game_id"].isin(up_gids_1)].copy()
+                        mdf_t60_up = mdf_t60[mdf_t60["game_id"].isin(up_gids_1)].copy()
+                        if len(mdf_t60_hist[mdf_t60_hist["season"] >= DEFAULT_HONEST_T60_MIN_SEASON]) >= 200 and not mdf_t60_up.empty:
+                            mm = fit_nba_match_model(
+                                mdf_t60_hist,
+                                train_max_season=max_hist_szn,
+                                train_min_season=DEFAULT_HONEST_T60_MIN_SEASON,
+                            )
+                            mdf_up = mdf_t60_up
+                            used_t60_match = True
+            except Exception:
+                mm = None
+        if mm is None:
+            mm = fit_nba_match_model(mdf_hist, train_max_season=max_hist_szn, train_min_season=min_fit_szn)
     mp_up_df = mm.predict_full(mdf_up)
     for c in mp_up_df.columns:
         mdf_up[c] = mp_up_df[c].to_numpy()
@@ -984,10 +1046,12 @@ def score_upcoming_nba_slate(
             "ref_pf_oe": round(float(getattr(r, "ref_pf_oe", 0.0)), 2),
             "pred_margin": round(float(r.pred_margin), 2),
             "pred_margin_sd": round(float(r.pred_margin_sd), 2),
+            "spread_cal_scale": round(float(getattr(mm, "spread_cal_scale", DEFAULT_SPREAD_CAL_SCALE)), 4),
             "p_home_win": round(float(r.p_home_win), 4),
             "p_away_win": round(1.0 - float(r.p_home_win), 4),
             "pred_total": round(float(r.pred_total), 2),
             "pred_total_sd": round(float(r.pred_total_sd), 2),
+            "total_cal_scale": round(float(getattr(mm, "total_cal_scale", DEFAULT_TOTAL_CAL_SCALE)), 4),
             "home_net_slow": round(float(r.h_net_slow), 2),
             "away_net_slow": round(float(r.a_net_slow), 2),
             "home_xrapm_net": round(float(getattr(r, "h_active_xrapm_net", 0.0)), 2),
@@ -1057,7 +1121,8 @@ def score_upcoming_nba_slate(
 
     return {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": "v9.5" if use_v7_stack else "v9.5_fast",
+        "model_version": "v9.6" if use_v7_stack else "v9.6_fast",
+        "match_roster_mode": "t60_honest" if used_t60_match else "t0_active",
         "prop_centering_scales": centering_scales_out,
         "nba_injury_report_label": (live_lineups or {}).get("nba_pdf_label", ""),
         "nba_injury_report_url": (live_lineups or {}).get("nba_pdf_url", ""),
