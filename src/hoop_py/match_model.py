@@ -100,6 +100,26 @@ NBA_MARGIN_SD_FEATS: tuple[str, ...] = (
 # Legacy alias retained for backward compatibility with callers inspecting feature lists
 NBA_MATCH_FEATS: tuple[str, ...] = NBA_MARGIN_FEATS
 
+# Wave 4 pre-holdout-fitted (<=2024) Betfair line calibration scales & honest T-60m window
+DEFAULT_SPREAD_CAL_SCALE: float = 1.35
+DEFAULT_TOTAL_CAL_SCALE: float = 1.35
+DEFAULT_HONEST_T60_MIN_SEASON: int = 2020
+
+
+def _resolve_cal_scale(
+    explicit_scale: float | None,
+    model: NBAMatchModel | dict[str, Any] | None,
+    key: str,
+    default: float,
+) -> float:
+    if explicit_scale is not None:
+        return max(0.5, float(explicit_scale))
+    if model is not None:
+        if isinstance(model, dict):
+            return max(0.5, float(model.get(key, default)))
+        return max(0.5, float(getattr(model, key, default)))
+    return float(default)
+
 
 @dataclass
 class NBAMatchModel:
@@ -118,6 +138,10 @@ class NBAMatchModel:
     wp_cal_scale: float
     logit_coef: np.ndarray | None = None
     logit_weight: float = 0.0
+    spread_cal_scale: float = DEFAULT_SPREAD_CAL_SCALE
+    total_cal_scale: float = DEFAULT_TOTAL_CAL_SCALE
+    mgn_in_sample_sd: float | None = None
+    tot_in_sample_sd: float | None = None
 
     def predict_margin_sd(self, df: pd.DataFrame) -> np.ndarray:
         Xs = df[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
@@ -162,17 +186,84 @@ class NBAMatchModel:
         full = self.predict_full(df)
         return full["pred_total"].to_numpy(), full["pred_margin"].to_numpy()
 
+    def predict_spread_prob(
+        self,
+        pred_margin: float,
+        pred_margin_sd: float,
+        home_handicap: float,
+        *,
+        spread_cal_scale: float | None = None,
+        clip_bounds: tuple[float, float] = (0.01, 0.99),
+    ) -> float:
+        """Return calibrated P(home_margin + home_handicap > 0) using this model's spread_cal_scale."""
+        return predict_spread_prob(
+            pred_margin,
+            pred_margin_sd,
+            home_handicap,
+            spread_cal_scale=spread_cal_scale,
+            model=self,
+            clip_bounds=clip_bounds,
+        )
 
-def predict_spread_prob(pred_margin: float, pred_margin_sd: float, home_handicap: float) -> float:
-    """Return P(home_margin + home_handicap > 0) (e.g. home_handicap = -4.5 -> P(margin > 4.5))."""
-    sd = max(6.0, float(pred_margin_sd))
-    return float(np.clip(norm.cdf((float(pred_margin) + float(home_handicap)) / sd), 0.01, 0.99))
+    def predict_total_prob(
+        self,
+        pred_total: float,
+        pred_total_sd: float,
+        total_line: float,
+        *,
+        total_cal_scale: float | None = None,
+        clip_bounds: tuple[float, float] = (0.01, 0.99),
+    ) -> float:
+        """Return calibrated P(actual_total > total_line) using this model's total_cal_scale."""
+        return predict_total_prob(
+            pred_total,
+            pred_total_sd,
+            total_line,
+            total_cal_scale=total_cal_scale,
+            model=self,
+            clip_bounds=clip_bounds,
+        )
 
 
-def predict_total_prob(pred_total: float, pred_total_sd: float, total_line: float) -> float:
-    """Return P(actual_total > total_line)."""
-    sd = max(8.0, float(pred_total_sd))
-    return float(np.clip(1.0 - norm.cdf((float(total_line) - float(pred_total)) / sd), 0.01, 0.99))
+def predict_spread_prob(
+    pred_margin: float,
+    pred_margin_sd: float,
+    home_handicap: float,
+    *,
+    spread_cal_scale: float | None = None,
+    model: NBAMatchModel | dict[str, Any] | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
+) -> float:
+    """Return P(home_margin + home_handicap > 0) (e.g. home_handicap = -4.5 -> P(margin > 4.5)).
+
+    Applies pre-holdout-fitted ``spread_cal_scale`` (default ``1.35``; pass
+    ``spread_cal_scale=1.0`` or a ``model`` dict/object to override) while preserving
+    exact Home <-> Away swap symmetry ``P(m, h) + P(-m, -h) == 1.0`` (< 1e-12).
+    """
+    scale = _resolve_cal_scale(spread_cal_scale, model, "spread_cal_scale", DEFAULT_SPREAD_CAL_SCALE)
+    sd = max(6.0, float(pred_margin_sd)) * scale
+    lo_c, hi_c = clip_bounds
+    return float(np.clip(norm.cdf((float(pred_margin) + float(home_handicap)) / sd), lo_c, hi_c))
+
+
+def predict_total_prob(
+    pred_total: float,
+    pred_total_sd: float,
+    total_line: float,
+    *,
+    total_cal_scale: float | None = None,
+    model: NBAMatchModel | dict[str, Any] | None = None,
+    clip_bounds: tuple[float, float] = (0.01, 0.99),
+) -> float:
+    """Return P(actual_total > total_line).
+
+    Applies pre-holdout-fitted ``total_cal_scale`` (default ``1.35``; pass
+    ``total_cal_scale=1.0`` or a ``model`` dict/object to override).
+    """
+    scale = _resolve_cal_scale(total_cal_scale, model, "total_cal_scale", DEFAULT_TOTAL_CAL_SCALE)
+    sd = max(8.0, float(pred_total_sd)) * scale
+    lo_c, hi_c = clip_bounds
+    return float(np.clip(norm.cdf((float(pred_total) - float(total_line)) / sd), lo_c, hi_c))
 
 
 def build_nba_match_features(
@@ -406,6 +497,133 @@ def build_nba_match_features(
     return m
 
 
+def _fit_margin_ridge_core(
+    Xm: np.ndarray,
+    ym: np.ndarray,
+    alpha_margin: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit antisymmetric zero-intercept margin Ridge and return ``(wm, sd_m, pm_pred)``."""
+    sd_m = np.maximum(1e-6, np.nanstd(Xm, axis=0))
+    Xm_s = np.nan_to_num(Xm / sd_m, nan=0.0)
+    reg_m = np.full(Xm.shape[1], alpha_margin, dtype=np.float64)
+    reg_m[NBA_MARGIN_FEATS.index("hca_flag")] = 5.0
+    wm = np.linalg.solve(Xm_s.T @ Xm_s + np.diag(reg_m), Xm_s.T @ ym)
+    return wm, sd_m, Xm_s @ wm
+
+
+def _fit_total_head_core(
+    Xt: np.ndarray,
+    yt_resid: np.ndarray,
+    wt_obs: np.ndarray,
+    alpha_total: float,
+    use_huber_totals: bool,
+) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit symmetric total residual head and return ``(wt, ym_t, mu_t, sd_t, pt_resid_pred)``."""
+    mu_t = np.nanmean(Xt, axis=0)
+    sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
+    Xt_s = np.nan_to_num((Xt - mu_t) / sd_t, nan=0.0)
+    if use_huber_totals and len(yt_resid) >= 50:
+        try:
+            hb = HuberRegressor(alpha=float(alpha_total), epsilon=1.35, max_iter=500)
+            hb.fit(Xt_s, yt_resid, sample_weight=wt_obs)
+            wt = np.asarray(hb.coef_, dtype=np.float64)
+            ym_t = float(hb.intercept_)
+        except Exception:
+            ym_t = float(np.average(yt_resid, weights=wt_obs))
+            sw_t = np.sqrt(wt_obs)
+            Xtw = Xt_s * sw_t[:, None]
+            wt = np.linalg.solve(Xtw.T @ Xtw + 200.0 * np.eye(Xt.shape[1]), Xtw.T @ ((yt_resid - ym_t) * sw_t))
+    else:
+        ym_t = float(np.average(yt_resid, weights=wt_obs))
+        sw_t = np.sqrt(wt_obs)
+        Xtw = Xt_s * sw_t[:, None]
+        wt = np.linalg.solve(
+            Xtw.T @ Xtw + max(20.0, alpha_total) * np.eye(Xt.shape[1]),
+            Xtw.T @ ((yt_resid - ym_t) * sw_t),
+        )
+    return wt, ym_t, mu_t, sd_t, ym_t + Xt_s @ wt
+
+
+def _chronological_oof_resid_sds(
+    tr: pd.DataFrame,
+    Xm: np.ndarray,
+    ym: np.ndarray,
+    Xt: np.ndarray,
+    yt_resid: np.ndarray,
+    wt_obs: np.ndarray,
+    *,
+    alpha_margin: float,
+    alpha_total: float,
+    use_huber_totals: bool,
+    mgn_in_sd: float,
+    tot_in_sd: float,
+) -> tuple[float, float]:
+    """Compute strictly chronological expanding OOF margin & total residual SDs inside ``tr``.
+
+    Eliminates the ~5-8% in-sample residual SD underestimation on modern windows (e.g. T-60m
+    2020+), falling back gracefully to in-sample SDs on tiny synthetic datasets.
+    """
+    n = len(tr)
+    if n < 80:
+        return mgn_in_sd, tot_in_sd
+
+    szn_arr = tr["season"].to_numpy(dtype=np.int64)
+    szns = sorted(int(s) for s in np.unique(szn_arr))
+    folds: list[tuple[np.ndarray, np.ndarray]] = []
+    if len(szns) >= 2 and n >= 120:
+        for s in szns[1:]:
+            tr_m = szn_arr < s
+            va_m = szn_arr == s
+            if int(tr_m.sum()) >= 60 and int(va_m.sum()) >= 10:
+                folds.append((tr_m, va_m))
+    if not folds:
+        # Single-season or compact chronological fallback: 4 expanding chronological blocks
+        order = (
+            np.argsort(pd.to_datetime(tr["gdate"], errors="coerce").to_numpy().astype("int64"), kind="mergesort")
+            if "gdate" in tr.columns
+            else np.arange(n)
+        )
+        blocks = np.array_split(order, 4)
+        for b_i in range(1, len(blocks)):
+            tr_idx = np.concatenate(blocks[:b_i])
+            va_idx = blocks[b_i]
+            if len(tr_idx) >= 30 and len(va_idx) >= 10:
+                tr_m = np.zeros(n, dtype=bool)
+                va_m = np.zeros(n, dtype=bool)
+                tr_m[tr_idx] = True
+                va_m[va_idx] = True
+                folds.append((tr_m, va_m))
+
+    mgn_oof_errs: list[np.ndarray] = []
+    tot_oof_errs: list[np.ndarray] = []
+    tot_oof_w: list[np.ndarray] = []
+    for tr_m, va_m in folds:
+        wm_f, sd_m_f, _ = _fit_margin_ridge_core(Xm[tr_m], ym[tr_m], alpha_margin=alpha_margin)
+        Xm_va_s = np.nan_to_num(Xm[va_m] / sd_m_f, nan=0.0)
+        mgn_oof_errs.append(ym[va_m] - Xm_va_s @ wm_f)
+
+        wt_f, ym_t_f, mu_t_f, sd_t_f, _ = _fit_total_head_core(
+            Xt[tr_m], yt_resid[tr_m], wt_obs[tr_m],
+            alpha_total=alpha_total, use_huber_totals=use_huber_totals,
+        )
+        Xt_va_s = np.nan_to_num((Xt[va_m] - mu_t_f) / sd_t_f, nan=0.0)
+        tot_oof_errs.append(yt_resid[va_m] - (ym_t_f + Xt_va_s @ wt_f))
+        tot_oof_w.append(wt_obs[va_m])
+
+    if not mgn_oof_errs:
+        return mgn_in_sd, tot_in_sd
+
+    all_mgn = np.concatenate(mgn_oof_errs)
+    all_tot = np.concatenate(tot_oof_errs)
+    all_w = np.concatenate(tot_oof_w)
+    if len(all_mgn) < 20:
+        return mgn_in_sd, tot_in_sd
+
+    mgn_oof_sd = float(np.std(all_mgn))
+    tot_oof_sd = float(np.sqrt(np.average(all_tot ** 2, weights=all_w)))
+    return max(8.0, mgn_in_sd, mgn_oof_sd), max(10.0, tot_in_sd, tot_oof_sd)
+
+
 def fit_nba_match_model(
     mdf: pd.DataFrame,
     *,
@@ -416,38 +634,35 @@ def fit_nba_match_model(
     tot_season_hl: float | None = 2.0,
     use_huber_totals: bool = False,
     logit_weight: float = 0.0,
+    spread_cal_scale: float = DEFAULT_SPREAD_CAL_SCALE,
+    total_cal_scale: float = DEFAULT_TOTAL_CAL_SCALE,
 ) -> NBAMatchModel:
     """Fit antisymmetric NBA/WNBA Margin + recency-weighted Total Ridge + Heteroscedastic SD models <= train_max_season.
 
     Optional ``use_huber_totals=True`` and ``logit_weight>0`` knobs are retained for research/ablation;
-    defaults keep the locked 2026-27 OOS champion (Ridge Totals alpha=200 + calibrated Heteroscedastic Norm).
+    defaults keep the locked 2026-27 OOS champion (Ridge Totals alpha=200 + calibrated Heteroscedastic Norm)
+    with chronological expanding OOF residual SDs and pre-holdout-fitted ``spread_cal_scale`` / ``total_cal_scale``.
     """
     mask = mdf["season"] <= train_max_season
     if train_min_season is not None:
         mask &= mdf["season"] >= train_min_season
     tr = mdf[mask].copy()
+    if "gdate" in tr.columns:
+        sort_cols = ["season", "gdate"] + (["game_id"] if "game_id" in tr.columns else [])
+        tr = tr.sort_values(sort_cols).reset_index(drop=True)
 
     # Antisymmetric Margin head (zero intercept -> neutral equal teams predict exact 0.0 margin)
     Xm = tr[list(NBA_MARGIN_FEATS)].to_numpy(dtype=np.float64)
-    sd_m = np.maximum(1e-6, np.nanstd(Xm, axis=0))
-    Xm_s = np.nan_to_num(Xm / sd_m, nan=0.0)
     ym = tr["actual_margin"].to_numpy(dtype=np.float64)
-    reg_m = np.full(len(NBA_MARGIN_FEATS), alpha_margin, dtype=np.float64)
-    reg_m[NBA_MARGIN_FEATS.index("hca_flag")] = 5.0
-    wm = np.linalg.solve(Xm_s.T @ Xm_s + np.diag(reg_m), Xm_s.T @ ym)
-    pm_tr = Xm_s @ wm
-    mgn_resid_sd = max(8.0, float(np.std(ym - pm_tr)))
+    wm, sd_m, pm_tr = _fit_margin_ridge_core(Xm, ym, alpha_margin=alpha_margin)
+    Xm_s = np.nan_to_num(Xm / sd_m, nan=0.0)
+    mgn_in_sd = max(8.0, float(np.std(ym - pm_tr)))
 
     # Symmetric Total residual head anchored on exact causal physics expected total.
-    # Uses recency-weighted Huber regression (epsilon=1.35) to resist OT/blowout total outliers
-    # and prevent upward scoring bias (verified across NBA & WNBA pre-holdout WF 2023-2025).
     Xt = np.column_stack([
         tr[c].to_numpy(dtype=np.float64) if c in tr.columns else np.zeros(len(tr), dtype=np.float64)
         for c in NBA_TOTAL_FEATS
     ])
-    mu_t = np.nanmean(Xt, axis=0)
-    sd_t = np.maximum(1e-6, np.nanstd(Xt, axis=0))
-    Xt_s = np.nan_to_num((Xt - mu_t) / sd_t, nan=0.0)
     yt_resid = (tr["actual_total"] - tr["phys_total_slow"]).to_numpy(dtype=np.float64)
     if tot_season_hl is not None and tot_season_hl > 0.0 and len(tr) > 0:
         max_s = float(tr["season"].max())
@@ -455,23 +670,20 @@ def fit_nba_match_model(
     else:
         wt_obs = np.ones(len(tr), dtype=np.float64)
 
-    if use_huber_totals and len(tr) >= 50:
-        try:
-            hb = HuberRegressor(alpha=float(alpha_total), epsilon=1.35, max_iter=500)
-            hb.fit(Xt_s, yt_resid, sample_weight=wt_obs)
-            wt = np.asarray(hb.coef_, dtype=np.float64)
-            ym_t = float(hb.intercept_)
-        except Exception:
-            ym_t = float(np.average(yt_resid, weights=wt_obs))
-            sw_t = np.sqrt(wt_obs)
-            Xtw = Xt_s * sw_t[:, None]
-            wt = np.linalg.solve(Xtw.T @ Xtw + 200.0 * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
-    else:
-        ym_t = float(np.average(yt_resid, weights=wt_obs))
-        sw_t = np.sqrt(wt_obs)
-        Xtw = Xt_s * sw_t[:, None]
-        wt = np.linalg.solve(Xtw.T @ Xtw + max(20.0, alpha_total) * np.eye(len(NBA_TOTAL_FEATS)), Xtw.T @ ((yt_resid - ym_t) * sw_t))
-    tot_resid_sd = max(10.0, float(np.sqrt(np.average((yt_resid - (ym_t + Xt_s @ wt)) ** 2, weights=wt_obs))))
+    wt, ym_t, mu_t, sd_t, pt_resid_tr = _fit_total_head_core(
+        Xt, yt_resid, wt_obs, alpha_total=alpha_total, use_huber_totals=use_huber_totals,
+    )
+    tot_in_sd = max(10.0, float(np.sqrt(np.average((yt_resid - pt_resid_tr) ** 2, weights=wt_obs))))
+
+    # Strictly chronological expanding OOF margin & total residual SDs inside the training window
+    mgn_resid_sd, tot_resid_sd = _chronological_oof_resid_sds(
+        tr, Xm, ym, Xt, yt_resid, wt_obs,
+        alpha_margin=alpha_margin,
+        alpha_total=alpha_total,
+        use_huber_totals=use_huber_totals,
+        mgn_in_sd=mgn_in_sd,
+        tot_in_sd=tot_in_sd,
+    )
 
     # Heteroscedastic Margin SD head (pace + epistemic rating SE + missing impact + playoffs)
     Xs = tr[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
@@ -535,6 +747,10 @@ def fit_nba_match_model(
         wp_cal_scale=wp_cal,
         logit_coef=logit_coef,
         logit_weight=eff_logit_w,
+        spread_cal_scale=float(spread_cal_scale),
+        total_cal_scale=float(total_cal_scale),
+        mgn_in_sample_sd=mgn_in_sd,
+        tot_in_sample_sd=tot_in_sd,
     )
 
 

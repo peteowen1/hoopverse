@@ -86,6 +86,9 @@ from .live import (
     score_upcoming_nba_slate,
 )
 from .match_model import (
+    DEFAULT_HONEST_T60_MIN_SEASON,
+    DEFAULT_SPREAD_CAL_SCALE,
+    DEFAULT_TOTAL_CAL_SCALE,
     NBA_MARGIN_FEATS,
     NBA_MATCH_FEATS,
     NBA_TOTAL_FEATS,
@@ -112,6 +115,8 @@ from .pbp import (
 )
 from .player_props import (
     DEFAULT_CENTERED_PROPS,
+    DEFAULT_POINTS_PL_SD_A,
+    DEFAULT_POINTS_PL_SD_B,
     MIN_FEATS,
     MIN_FEATS_CONFIRMED,
     MIN_FEATS_PRE_LINEUP,
@@ -269,6 +274,8 @@ __all__ = [
     "build_causal_xrapm_ratings",
     "build_causal_team_xrapm_roster",
     "DEFAULT_CENTERED_PROPS",
+    "DEFAULT_POINTS_PL_SD_A",
+    "DEFAULT_POINTS_PL_SD_B",
     "NBA_PROPS",
     "MIN_FEATS",
     "MIN_FEATS_CONFIRMED",
@@ -283,6 +290,9 @@ __all__ = [
     "evaluate_nba_player_props_oos",
     "predict_over_prob",
     "predict_over_prob_vec",
+    "DEFAULT_HONEST_T60_MIN_SEASON",
+    "DEFAULT_SPREAD_CAL_SCALE",
+    "DEFAULT_TOTAL_CAL_SCALE",
     "NBA_MATCH_FEATS",
     "NBA_MARGIN_FEATS",
     "NBA_TOTAL_FEATS",
