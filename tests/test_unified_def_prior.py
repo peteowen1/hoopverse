@@ -9,8 +9,12 @@ from hoop_py import (
     UNIFIED_DEF_PRIOR_LG_RATES,
     UNIFIED_DEF_PRIOR_MEANS,
     UNIFIED_DEF_PRIOR_WEIGHTS,
+    UNIFIED_OFF_PRIOR_LG_RATES,
+    UNIFIED_OFF_PRIOR_MEANS,
+    UNIFIED_OFF_PRIOR_WEIGHTS,
     XRAPMConfig,
     build_causal_unified_def_prior,
+    build_causal_unified_off_prior,
     build_causal_xrapm_ratings,
 )
 
@@ -197,3 +201,54 @@ def test_unified_def_prior_xrapm_integration_and_backwards_compat() -> None:
     u_box_only = build_causal_unified_def_prior(pb, league="nba")
     assert len(u_box_only) == len(u_def)
     assert np.all(np.isfinite(u_box_only["unified_def_prior"]))
+
+
+def test_unified_off_prior_signs_causality_and_xrapm_integration() -> None:
+    """Verify all 12 unconstrained offensive weights, strict < gdate causality, and xRAPM integration."""
+    assert set(UNIFIED_OFF_PRIOR_WEIGHTS) == set(UNIFIED_OFF_PRIOR_MEANS)
+    assert len(UNIFIED_OFF_PRIOR_WEIGHTS) == 12
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["ast_48"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["pts_48"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["oreb_48"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["fg2_pct"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["fg3_pct"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["fg3a_rate"] > 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["tov_48"] < 0.0
+    assert UNIFIED_OFF_PRIOR_WEIGHTS["age"] < 0.0
+
+    pb, _, _, _, core, st = _make_synth_inputs(n_days=12)
+    pb["assists"] = np.where(pb["athlete_id"] == "H1", 10.0, 2.0)
+    pb["points"] = np.where(pb["athlete_id"] == "H1", 30.0, 10.0)
+    pb["turnovers"] = 2.0
+    pb["offensive_rebounds"] = np.where(pb["athlete_id"] == "H1", 3.0, 0.8)
+    pb["field_goals_attempted"] = np.where(pb["athlete_id"] == "H1", 18.0, 9.0)
+    pb["field_goals_made"] = np.where(pb["athlete_id"] == "H1", 10.5, 4.0)
+    pb["three_point_field_goals_attempted"] = np.where(pb["athlete_id"] == "H1", 7.0, 3.0)
+    pb["three_point_field_goals_made"] = np.where(pb["athlete_id"] == "H1", 3.2, 1.0)
+    pb["free_throws_attempted"] = np.where(pb["athlete_id"] == "H1", 7.0, 2.0)
+    pb["free_throws_made"] = np.where(pb["athlete_id"] == "H1", 6.2, 1.5)
+
+    u_off = build_causal_unified_off_prior(pb, player_core=core, league="nba")
+    assert np.all(np.isfinite(u_off["unified_off_prior"]))
+
+    # Strict causality: mutating >= day 7 must have zero impact on days < day 7
+    cut = pd.Timestamp("2025-01-07")
+    pb_mut = pb.copy()
+    pb_mut.loc[pd.to_datetime(pb_mut["game_date"]) >= cut, "assists"] = 25.0
+    u_mut = build_causal_unified_off_prior(pb_mut, player_core=core, league="nba")
+    early = u_off["gdate"] < cut
+    assert np.allclose(u_off.loc[early, "unified_off_prior"], u_mut.loc[early, "unified_off_prior"], atol=1e-12)
+    late_h1 = (u_off["gdate"] > cut) & (u_off["athlete_id"] == "H1")
+    assert (u_mut.loc[late_h1, "unified_off_prior"] > u_off.loc[late_h1, "unified_off_prior"]).all()
+
+    # Backwards compatibility + integration with build_causal_xrapm_ratings
+    cfg_def = XRAPMConfig(min_stints_to_solve=10, solve_interval_days=1)
+    xr_base = build_causal_xrapm_ratings(st, pb, league="nba", config=cfg_def)
+    xr_same = build_causal_xrapm_ratings(st, pb, unified_off_prior=u_off, league="nba", config=cfg_def)
+    assert np.allclose(xr_base["xrapm_off"], xr_same["xrapm_off"], atol=1e-12)
+
+    cfg_uni = XRAPMConfig(min_stints_to_solve=10, solve_interval_days=1, prior_off_unified_weight=1.0, ridge_lambda_off=8000.0)
+    xr_uni = build_causal_xrapm_ratings(st, pb, unified_off_prior=u_off, league="nba", config=cfg_uni)
+    snap = xr_uni[xr_uni["gdate"] == xr_uni["gdate"].max()].set_index("athlete_id")
+    assert snap.loc["H1", "xrapm_off"] > snap.loc["H2", "xrapm_off"] + 1.0
+    assert np.all(np.isfinite(xr_uni["xrapm_net"]))

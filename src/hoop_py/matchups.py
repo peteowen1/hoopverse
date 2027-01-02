@@ -111,6 +111,57 @@ UNIFIED_DEF_PRIOR_WEIGHTS: dict[str, float] = {
     "m_fg2a_100": -0.06288,
 }
 
+# Frozen Train 2018-2024 (n=673, >=1000m) unconstrained Joint RidgeCV (alpha=3.16) predicting
+# pure zero-prior stint Offensive RAPM (exact units: offensive pts added / 100 poss).
+# Uses 12 non-redundant Box + Bio features (dropping collinear matchup/screen duplicates);
+# Val 2025 OOS: r = +0.6311 (R2 = 39.8%); strict future xRAPM Offense OOS improves
+# 2025 r: 0.4193 -> 0.4824 (RMSE 1.833 -> 1.651) and 2026 r: 0.4410 -> 0.4912 (RMSE 1.761 -> 1.609).
+UNIFIED_OFF_PRIOR_LG_RATES: dict[str, float] = {
+    "pts_48": 22.10789,
+    "ast_48": 4.90335,
+    "tov_48": 2.64507,
+    "oreb_48": 2.01842,
+    "fga_48": 17.29080,
+    "fg3a_48": 6.64451,
+    "fta_48": 4.45109,
+    "fg2_pct": 0.52934,
+    "fg3_pct": 0.35970,
+    "ft_pct": 0.77547,
+    "fg3a_rate": 0.38428,
+    "height_in": 79.0,
+    "age": 26.0,
+}
+
+UNIFIED_OFF_PRIOR_MEANS: dict[str, float] = {
+    "pts_48": 20.51282,
+    "ast_48": 4.53753,
+    "tov_48": 2.53123,
+    "oreb_48": 2.10236,
+    "fg3a_48": 6.32927,
+    "fta_48": 4.02231,
+    "fg2_pct": 0.52501,
+    "fg3_pct": 0.35200,
+    "ft_pct": 0.76469,
+    "fg3a_rate": 0.38428,
+    "height_in": 78.41308,
+    "age": 28.41019,
+}
+
+UNIFIED_OFF_PRIOR_WEIGHTS: dict[str, float] = {
+    "pts_48": 0.17684,
+    "ast_48": 0.44291,
+    "tov_48": -0.71980,
+    "oreb_48": 0.39764,
+    "fg3a_48": 0.00669,
+    "fta_48": 0.05590,
+    "fg2_pct": 9.59726,
+    "fg3_pct": 13.63892,
+    "ft_pct": 2.38295,
+    "fg3a_rate": 2.54039,
+    "height_in": 0.03430,
+    "age": -0.02257,
+}
+
 
 def build_causal_matchup_tracking_ratings(
     player_box: pd.DataFrame,
@@ -557,3 +608,177 @@ def build_causal_unified_def_prior(
     df_out.attrs["hustle_match_rate"] = round(matched_h / max(1, n), 4)
     df_out.attrs["matchup_match_rate"] = round(matched_m / max(1, n), 4)
     return df_out
+
+
+def build_causal_unified_off_prior(
+    player_box: pd.DataFrame,
+    player_core: pd.DataFrame | None = None,
+    schedule: pd.DataFrame | None = None,
+    *,
+    league: str = "nba",
+    half_life_games: float = 120.0,
+    weights: dict[str, float] | None = None,
+    means: dict[str, float] | None = None,
+    lg_rates: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Build strictly causal (``< gdate``) Unified 12-Feature Offensive Prior (Box + Shot Diet + Bio).
+
+    Combines 12 non-redundant individual offensive signals (PTS/AST/TOV/OREB/3PA/FTA per 48,
+    2P%/3P%/FT%, 3PA spacing rate, height, age) in exact **offensive points added per 100
+    possessions** (0-centered, higher = better) using frozen Train 2018-2024 unconstrained RidgeCV
+    weights (``UNIFIED_OFF_PRIOR_WEIGHTS``; Val 2025 ``r = +0.6311``; lifts future xRAPM Offense
+    OOS from ``0.4193 -> 0.4824`` in 2025 and ``0.4410 -> 0.4912`` in 2026).
+    """
+    lcfg = get_league_config(league)
+    reg_min = float(lcfg["reg_minutes"])
+    w = weights or UNIFIED_OFF_PRIOR_WEIGHTS
+    m_ctr = means or UNIFIED_OFF_PRIOR_MEANS
+    lg = lg_rates or UNIFIED_OFF_PRIOR_LG_RATES
+
+    pb = clean_player_box(player_box, schedule=schedule, league=league)
+    pb_act = pb[~pb["dnp"]].sort_values(["gdate", "game_id", "athlete_id"]).reset_index(drop=True)
+    pb_gdates = pb_act["gdate"].to_numpy()
+    pb_days = pb_gdates.astype("datetime64[D]").astype(np.int64)
+    pb_aids = pb_act["athlete_id"].to_numpy()
+    pb_teams = pb_act["team"].to_numpy()
+
+    mins = pb_act["minutes"].to_numpy(dtype=np.float64)
+    pts = pb_act["points"].to_numpy(dtype=np.float64)
+    asts = pb_act["assists"].to_numpy(dtype=np.float64)
+    tovs = pb_act["turnovers"].to_numpy(dtype=np.float64)
+    orebs = pb_act["offensive_rebounds"].to_numpy(dtype=np.float64)
+    fgas = pb_act["field_goals_attempted"].to_numpy(dtype=np.float64)
+    fgms = pb_act["field_goals_made"].to_numpy(dtype=np.float64)
+    fg3as = pb_act["fg3a"].to_numpy(dtype=np.float64)
+    fg3ms = pb_act["fg3m"].to_numpy(dtype=np.float64)
+    ftas = pb_act["free_throws_attempted"].to_numpy(dtype=np.float64)
+    ftms = pb_act["free_throws_made"].to_numpy(dtype=np.float64)
+    fg2as = np.maximum(0.0, fgas - fg3as)
+    fg2ms = np.maximum(0.0, fgms - fg3ms)
+
+    uniq_a, aid_idx = np.unique(pb_aids, return_inverse=True)
+    n_p = len(uniq_a)
+
+    # Static player height & DOB lookup
+    p_ht = np.full(n_p, float(lg["height_in"]), dtype=np.float64)
+    p_dob_days = np.full(n_p, np.nan, dtype=np.float64)
+    if player_core is not None and not player_core.empty:
+        bio = build_player_bio_table(player_core, league=league)
+        ht_map = dict(zip(bio["athlete_id"].astype(str), bio["height_in"]))
+        dob_map = dict(zip(bio["athlete_id"].astype(str), bio["dob"]))
+        for i_p, aid in enumerate(uniq_a):
+            hv = ht_map.get(str(aid), np.nan)
+            if pd.notna(hv) and np.isfinite(float(hv)):
+                p_ht[i_p] = float(hv)
+            dv = dob_map.get(str(aid), pd.NaT)
+            if pd.notna(dv):
+                p_dob_days[i_p] = float(np.datetime64(pd.Timestamp(dv), "D").astype(np.int64))
+
+    d_g = 0.5 ** (1.0 / max(1.0, float(half_life_games)))
+    b_min = np.zeros(n_p, dtype=np.float64)
+    b_pts = np.zeros(n_p, dtype=np.float64)
+    b_ast = np.zeros(n_p, dtype=np.float64)
+    b_tov = np.zeros(n_p, dtype=np.float64)
+    b_oreb = np.zeros(n_p, dtype=np.float64)
+    b_fga = np.zeros(n_p, dtype=np.float64)
+    b_fg3a = np.zeros(n_p, dtype=np.float64)
+    b_fg3m = np.zeros(n_p, dtype=np.float64)
+    b_fg2a = np.zeros(n_p, dtype=np.float64)
+    b_fg2m = np.zeros(n_p, dtype=np.float64)
+    b_fta = np.zeros(n_p, dtype=np.float64)
+    b_ftm = np.zeros(n_p, dtype=np.float64)
+
+    k_m = 400.0
+    k_fg2 = 150.0
+    k_fg3 = 200.0
+    k_ft = 80.0
+
+    r_pts = float(lg["pts_48"]) / reg_min
+    r_ast = float(lg["ast_48"]) / reg_min
+    r_tov = float(lg["tov_48"]) / reg_min
+    r_oreb = float(lg["oreb_48"]) / reg_min
+    r_fga = float(lg["fga_48"]) / reg_min
+    r_fg3a = float(lg["fg3a_48"]) / reg_min
+    r_fta = float(lg["fta_48"]) / reg_min
+    r_fg2p = float(lg["fg2_pct"])
+    r_fg3p = float(lg["fg3_pct"])
+    r_ftp = float(lg["ft_pct"])
+    def_age = float(lg["age"])
+
+    n = len(pb_act)
+    out_prior = np.empty(n, dtype=np.float64)
+    out_pts48 = np.empty(n, dtype=np.float64)
+    out_ast48 = np.empty(n, dtype=np.float64)
+    out_fg3rate = np.empty(n, dtype=np.float64)
+
+    chg = np.flatnonzero(np.concatenate(([True], pb_days[1:] != pb_days[:-1], [True])))
+    for bi in range(len(chg) - 1):
+        lo, hi = int(chg[bi]), int(chg[bi + 1])
+        sl = aid_idx[lo:hi]
+        day_f = float(pb_days[lo])
+
+        den = b_min[sl] + k_m
+        f_pts = reg_min * (b_pts[sl] + k_m * r_pts) / den
+        f_ast = reg_min * (b_ast[sl] + k_m * r_ast) / den
+        f_tov = reg_min * (b_tov[sl] + k_m * r_tov) / den
+        f_oreb = reg_min * (b_oreb[sl] + k_m * r_oreb) / den
+        f_fga = reg_min * (b_fga[sl] + k_m * r_fga) / den
+        f_fg3a = reg_min * (b_fg3a[sl] + k_m * r_fg3a) / den
+        f_fta = reg_min * (b_fta[sl] + k_m * r_fta) / den
+        f_fg2p = (b_fg2m[sl] + k_fg2 * r_fg2p) / (b_fg2a[sl] + k_fg2)
+        f_fg3p = (b_fg3m[sl] + k_fg3 * r_fg3p) / (b_fg3a[sl] + k_fg3)
+        f_ftp = (b_ftm[sl] + k_ft * r_ftp) / (b_fta[sl] + k_ft)
+        f_3rate = f_fg3a / np.maximum(1.0, f_fga)
+
+        dob_sl = p_dob_days[sl]
+        f_age = np.where(np.isfinite(dob_sl), np.clip((day_f - dob_sl) / 365.25, 18.5, 42.5), def_age)
+
+        pred = (
+            w["pts_48"] * (f_pts - m_ctr["pts_48"])
+            + w["ast_48"] * (f_ast - m_ctr["ast_48"])
+            + w["tov_48"] * (f_tov - m_ctr["tov_48"])
+            + w["oreb_48"] * (f_oreb - m_ctr["oreb_48"])
+            + w["fg3a_48"] * (f_fg3a - m_ctr["fg3a_48"])
+            + w["fta_48"] * (f_fta - m_ctr["fta_48"])
+            + w["fg2_pct"] * (f_fg2p - m_ctr["fg2_pct"])
+            + w["fg3_pct"] * (f_fg3p - m_ctr["fg3_pct"])
+            + w["ft_pct"] * (f_ftp - m_ctr["ft_pct"])
+            + w["fg3a_rate"] * (f_3rate - m_ctr["fg3a_rate"])
+            + w["height_in"] * (p_ht[sl] - m_ctr["height_in"])
+            + w["age"] * (f_age - m_ctr["age"])
+        )
+        out_prior[lo:hi] = np.clip(pred, -6.0, 8.0)
+        out_pts48[lo:hi] = f_pts
+        out_ast48[lo:hi] = f_ast
+        out_fg3rate[lo:hi] = f_3rate
+
+        # Strictly post-date updates ONLY AFTER gdate completes
+        for idx in range(lo, hi):
+            m = mins[idx]
+            if m <= 0.0:
+                continue
+            pi = int(aid_idx[idx])
+            b_min[pi] = d_g * b_min[pi] + m
+            b_pts[pi] = d_g * b_pts[pi] + pts[idx]
+            b_ast[pi] = d_g * b_ast[pi] + asts[idx]
+            b_tov[pi] = d_g * b_tov[pi] + tovs[idx]
+            b_oreb[pi] = d_g * b_oreb[pi] + orebs[idx]
+            b_fga[pi] = d_g * b_fga[pi] + fgas[idx]
+            b_fg3a[pi] = d_g * b_fg3a[pi] + fg3as[idx]
+            b_fg3m[pi] = d_g * b_fg3m[pi] + fg3ms[idx]
+            b_fg2a[pi] = d_g * b_fg2a[pi] + fg2as[idx]
+            b_fg2m[pi] = d_g * b_fg2m[pi] + fg2ms[idx]
+            b_fta[pi] = d_g * b_fta[pi] + ftas[idx]
+            b_ftm[pi] = d_g * b_ftm[pi] + ftms[idx]
+
+    return pd.DataFrame({
+        "game_id": pb_act["game_id"].to_numpy(),
+        "season": pb_act["season"].to_numpy(dtype=np.int32),
+        "gdate": pb_gdates,
+        "team": pb_teams,
+        "athlete_id": pb_aids,
+        "unified_off_prior": out_prior,
+        "u_pts_48": out_pts48,
+        "u_ast_48": out_ast48,
+        "u_fg3a_rate": out_fg3rate,
+    })

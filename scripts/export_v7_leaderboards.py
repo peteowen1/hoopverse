@@ -20,6 +20,7 @@ from hoop_py import (
     build_causal_pbp_epv_player_ratings,
     build_causal_player_impact_and_roster,
     build_causal_unified_def_prior,
+    build_causal_unified_off_prior,
     build_causal_xrapm_ratings,
     build_player_bio_table,
     get_league_cache_dir,
@@ -49,11 +50,18 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
     core = load_league_player_core(league)
 
     u_def = None
+    u_off = None
     gh = gl = mo = md = pd.DataFrame()
     xr_cfg = XRAPMConfig()
     if league == "nba":
         gh, gl = load_nba_hustle_cache()
         mo, md = load_nba_matchups_cache()
+        u_off = build_causal_unified_off_prior(
+            pb[pb["season"] >= 2018],
+            player_core=core if not core.empty else None,
+            schedule=sc[sc["season"] >= 2018],
+            league="nba",
+        )
         if not gh.empty and not gl.empty and not md.empty:
             u_def = build_causal_unified_def_prior(
                 pb[pb["season"] >= 2018],
@@ -64,7 +72,12 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
                 schedule=sc[sc["season"] >= 2018],
                 league="nba",
             )
-            xr_cfg = XRAPMConfig(prior_def_unified_weight=1.0, ridge_lambda_def=8000.0)
+            xr_cfg = XRAPMConfig(
+                prior_off_unified_weight=1.0,
+                prior_def_unified_weight=1.0,
+                ridge_lambda_off=8000.0,
+                ridge_lambda_def=8000.0,
+            )
 
     xr = build_causal_xrapm_ratings(
         stints,
@@ -72,6 +85,7 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
         player_impact=p_imp,
         pbp_epv_ratings=c_epv,
         unified_def_prior=u_def,
+        unified_off_prior=u_off,
         schedule=sc,
         league=league,
         config=xr_cfg,
@@ -113,6 +127,9 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
         board = attach_causal_bio_features(board, bio, league=league)
 
     if league == "nba":
+        if u_off is not None and not u_off.empty:
+            uo_l = u_off[u_off["season"] == target_season].sort_values("gdate").groupby("athlete_id", as_index=False).last()
+            board = board.merge(uo_l[["athlete_id", "unified_off_prior"]], on="athlete_id", how="left")
         if u_def is not None and not u_def.empty:
             ud_l = u_def[u_def["season"] == target_season].sort_values("gdate").groupby("athlete_id", as_index=False).last()
             board = board.merge(ud_l[["athlete_id", "unified_def_prior"]], on="athlete_id", how="left")
@@ -152,7 +169,7 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
     tmp.replace(out_json)
 
     print(f"\n=== {league.upper()} {target_season} v7.0 LEADERBOARD (n={len(board)} >= {min_minutes:.0f}m -> {out_json.name}) ===")
-    cols_show = [c for c in ("rank", "player_name", "team", "age_at_game", "mpg", "xrapm_off", "xrapm_def", "xrapm_net", "unified_def_prior", "pbp_epv_pm") if c in board.columns]
+    cols_show = [c for c in ("rank", "player_name", "team", "age_at_game", "mpg", "xrapm_off", "xrapm_def", "xrapm_net", "unified_off_prior", "unified_def_prior") if c in board.columns]
     print(board[cols_show].head(10).to_string(index=False))
     return board
 
