@@ -1,6 +1,6 @@
-# Daily automated T-30m / T-18m NBA v9.1 slate, shadow CLV & live R2 refresh runner
+# Daily automated T-30m / T-18m NBA v9.6 slate, shadow CLV & live R2 refresh runner
 # Scheduled via Windows Task Scheduler (`hoopverse-nba-shadow-t30`) at 10:25, 10:42, 13:25, 13:42 AEDT
-# (right inside the NBA T-30m / T-18m official daily lineups + official.nba.com referee window).
+# (first-party ESPN + stats.nba.com + official NBA injury PDF sync, right inside the T-30m / T-18m window).
 # Note: keep ErrorActionPreference = Continue so PowerShell 5.1 never terminates on native stderr warnings;
 # check $LASTEXITCODE explicitly after each Python invocation.
 $ErrorActionPreference = "Continue"
