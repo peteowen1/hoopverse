@@ -860,3 +860,41 @@ def test_referee_fta_interaction_points_only_and_graceful_fallback() -> None:
         assert np.allclose(x_r, x_n, atol=1e-12), f"{prop} should not depend on ref_fta_oe"
 
 
+def test_wnba_league_aware_totals_and_pace_defaults() -> None:
+    """WNBA uses sharper pace lambda (4/6), stronger totals Ridge (800, hl=None) & total_cal_scale=2.50,
+    while default NBA settings remain untouched (8/12, 200, hl=2.0, cal_scales=1.35/1.35)."""
+    from hoop_py import LEAGUE_CONFIG
+
+    nba_cfg = LEAGUE_CONFIG["nba"]
+    wnba_cfg = LEAGUE_CONFIG["wnba"]
+    assert nba_cfg["alpha_total"] == 200.0 and nba_cfg["tot_season_hl"] == 2.0
+    assert nba_cfg["total_cal_scale"] == 1.35 and nba_cfg["ridge_lambda_pace_slow"] == 12.0
+    assert wnba_cfg["alpha_total"] == 800.0 and wnba_cfg["tot_season_hl"] is None
+    assert wnba_cfg["spread_cal_scale"] == 1.35 and wnba_cfg["total_cal_scale"] == 2.50
+    assert wnba_cfg["ridge_lambda_pace_fast"] == 4.0 and wnba_cfg["ridge_lambda_pace_slow"] == 6.0
+
+    # Minimal synthetic match feature frame to verify league-aware cal_scale routing
+    rng = np.random.default_rng(7)
+    n = 60
+    cols = {
+        "game_id": [f"G{i}" for i in range(n)],
+        "season": [2024] * n,
+        "gdate": pd.date_range("2024-05-15", periods=n, freq="D"),
+        "home_team": ["LV"] * n,
+        "away_team": ["NY"] * n,
+        "actual_margin": rng.normal(0.0, 11.0, n),
+        "actual_total": rng.normal(164.0, 16.0, n),
+        "phys_total_slow": np.full(n, 164.0),
+        "home_win": (rng.random(n) > 0.5).astype(float),
+    }
+    from hoop_py.match_model import NBA_MARGIN_FEATS, NBA_MARGIN_SD_FEATS, NBA_TOTAL_FEATS
+    for c in set(NBA_MARGIN_FEATS) | set(NBA_TOTAL_FEATS) | set(NBA_MARGIN_SD_FEATS):
+        cols[c] = rng.normal(0.0, 1.0, n) if c != "hca_flag" else np.ones(n)
+    mdf = pd.DataFrame(cols)
+    mm_nba = fit_nba_match_model(mdf, train_max_season=2024)
+    mm_wnba = fit_nba_match_model(mdf, league="wnba", train_max_season=2024)
+    assert mm_nba.spread_cal_scale == 1.35 and mm_nba.total_cal_scale == 1.35
+    assert mm_wnba.spread_cal_scale == 1.35 and mm_wnba.total_cal_scale == 2.50
+
+
+
