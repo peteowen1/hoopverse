@@ -23,12 +23,14 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .bio_aging import _norm_player_name
+from .bio_aging import _norm_player_name, build_player_bio_table
 from .constants import clean_player_box, get_league_config, normalize_team_abbr
 
 # Empirically fitted Ridge weights on Train 2018-2024 (n=660, >=1000m) predicting PURE
 # zero-prior stint Defensive RAPM (exact units: defensive pts prevented / 100 poss).
 # Val 2025 OOS (n=366, >=500m): r = +0.462 (R2 = 21.4%, RMSE = 1.319).
+# Note: kept for backwards compatibility; prefer ``build_causal_unified_def_prior`` which fits
+# Box + Bio + Hustle + Matchups jointly without collinear sign-flips (Val 2025 r = +0.5315).
 MATCHUP_DEF_DRAPM_WEIGHTS: dict[str, float] = {
     "dfg2_pct_delta": -24.4376,
     "tov_forced_100_delta": 0.7732,
@@ -42,6 +44,71 @@ MATCHUP_LG_MEANS: dict[str, float] = {
     "dfg3_pct": 0.3577,
     "tov_forced_100": 2.6821,
     "m_blk_48": 0.6562,
+}
+
+# Frozen Train 2018-2024 league baseline rates for EB shrinkage in the Unified Defensive Prior.
+UNIFIED_DEF_PRIOR_LG_RATES: dict[str, float] = {
+    "stl_48": 1.49427,
+    "blk_48": 0.96326,
+    "dreb_48": 6.73979,
+    "pf_48": 3.95961,
+    "height_in": 79.0,
+    "weight_lb": 215.0,
+    "defl_48": 2.81402,
+    "chg_48": 0.10288,
+    "dloose_48": 0.68859,
+    "cont2_48": 6.55409,
+    "cont3_48": 4.18026,
+    "dbox_48": 2.42660,
+    "m_dfg2": 0.52379,
+    "m_dfg3": 0.35771,
+    "m_tov_100": 2.69320,
+    "m_sf_100": 1.60276,
+    "m_fg2a_100": 13.01007,
+}
+
+# Frozen Train 2018-2024 (n=673, >=1000m) unconstrained Joint RidgeCV (alpha=39.8) predicting
+# pure zero-prior stint Defensive RAPM (exact units: defensive pts prevented / 100 poss).
+# Val 2025 OOS (n=379, >=500m): r = +0.5315, R2 = 28.2%, RMSE = 1.2770 (beats legacy 50/50
+# hustle+matchup blend r = +0.5166, RMSE = 1.3098; resolves collinear block sign-flip naturally).
+UNIFIED_DEF_PRIOR_MEANS: dict[str, float] = {
+    "stl_48": 1.48088,
+    "blk_48": 0.97674,
+    "dreb_48": 6.61180,
+    "pf_48": 4.15116,
+    "height_in": 78.41308,
+    "weight_lb": 217.12184,
+    "defl_48": 2.80022,
+    "chg_48": 0.10882,
+    "dloose_48": 0.69310,
+    "cont2_48": 6.75748,
+    "cont3_48": 4.25270,
+    "dbox_48": 2.61203,
+    "m_dfg2": 0.52707,
+    "m_dfg3": 0.35788,
+    "m_tov_100": 2.72381,
+    "m_sf_100": 1.71120,
+    "m_fg2a_100": 13.11280,
+}
+
+UNIFIED_DEF_PRIOR_WEIGHTS: dict[str, float] = {
+    "stl_48": 0.33919,
+    "blk_48": 0.16243,
+    "dreb_48": 0.03584,
+    "pf_48": 0.00830,
+    "height_in": -0.00725,
+    "weight_lb": -0.00401,
+    "defl_48": 0.22793,
+    "chg_48": 0.92386,
+    "dloose_48": 0.44459,
+    "cont2_48": -0.02665,
+    "cont3_48": 0.01086,
+    "dbox_48": 0.05553,
+    "m_dfg2": -24.98071,
+    "m_dfg3": -20.49252,
+    "m_tov_100": 0.45337,
+    "m_sf_100": -0.23309,
+    "m_fg2a_100": -0.06288,
 }
 
 
@@ -211,4 +278,282 @@ def build_causal_matchup_tracking_ratings(
     })
     df_out.attrs["off_match_rate"] = round(matched_o / max(1, n), 4)
     df_out.attrs["def_match_rate"] = round(matched_d / max(1, n), 4)
+    return df_out
+
+
+def build_causal_unified_def_prior(
+    player_box: pd.DataFrame,
+    game_hustle: pd.DataFrame | None = None,
+    team_game_logs: pd.DataFrame | None = None,
+    matchups_def: pd.DataFrame | None = None,
+    player_core: pd.DataFrame | None = None,
+    schedule: pd.DataFrame | None = None,
+    *,
+    league: str = "nba",
+    half_life_games: float = 120.0,
+    weights: dict[str, float] | None = None,
+    means: dict[str, float] | None = None,
+    lg_rates: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Build strictly causal (``< gdate``) Unified 17-Feature Defensive Prior (Box + Bio + Hustle + Matchups).
+
+    Jointly combines all 17 individual defensive signals in exact **defensive points prevented per 100
+    possessions** (0-centered, higher = better defender) using frozen Train 2018-2024 unconstrained
+    RidgeCV weights (``UNIFIED_DEF_PRIOR_WEIGHTS``; Val 2025 OOS ``r = +0.5315``, ``R2 = 28.2%``,
+    ``RMSE = 1.2770`` vs pure zero-prior stint Defensive RAPM).
+
+    Fitting all 17 features jointly eliminates the collinear negative block weight from legacy 3-feature
+    matchup-only Ridge while keeping 5v5 stint deterrence cleanly outside ``theta_0`` so xRAPM never
+    double-counts lineup data.
+    """
+    lcfg = get_league_config(league)
+    reg_min = float(lcfg["reg_minutes"])
+    w = weights or UNIFIED_DEF_PRIOR_WEIGHTS
+    m_ctr = means or UNIFIED_DEF_PRIOR_MEANS
+    lg = lg_rates or UNIFIED_DEF_PRIOR_LG_RATES
+
+    # 1. Index official per-game hustle logs by (day_int, team, norm_name)
+    h_map: dict[tuple[int, str, str], tuple[float, float, float, float, float, float]] = {}
+    if game_hustle is not None and not game_hustle.empty:
+        h = game_hustle.copy()
+        if "gdate" in h.columns:
+            h["gdate"] = pd.to_datetime(h["gdate"], errors="coerce").dt.normalize()
+        elif team_game_logs is not None and not team_game_logs.empty:
+            gl = team_game_logs[["game_id", "game_date"]].drop_duplicates("game_id").copy()
+            gl["game_id"] = gl["game_id"].astype(str)
+            gl["gdate"] = pd.to_datetime(gl["game_date"], errors="coerce").dt.normalize()
+            h["game_id"] = h["game_id"].astype(str)
+            h["gdate"] = h["game_id"].map(dict(zip(gl["game_id"], gl["gdate"])))
+        else:
+            h["gdate"] = pd.NaT
+        h = h[h["gdate"].notna()].copy()
+        if not h.empty:
+            h["team"] = h["team_abbreviation"].map(lambda x: normalize_team_abbr(x, league=league))
+            h["pn"] = h["player_name"].map(_norm_player_name)
+            for c in (
+                "deflections", "charges_drawn", "def_loose_balls_recovered",
+                "contested_shots_2_pt", "contested_shots_3_pt", "def_boxouts",
+            ):
+                h[c] = pd.to_numeric(h[c], errors="coerce").fillna(0.0) if c in h.columns else 0.0
+            h_days = h["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+            for d_i, tm, pn, df_v, ch_v, dl_v, c2_v, c3_v, db_v in zip(
+                h_days, h["team"], h["pn"],
+                h["deflections"], h["charges_drawn"], h["def_loose_balls_recovered"],
+                h["contested_shots_2_pt"], h["contested_shots_3_pt"], h["def_boxouts"],
+            ):
+                h_map[(int(d_i), str(tm), str(pn))] = (
+                    float(df_v), float(ch_v), float(dl_v), float(c2_v), float(c3_v), float(db_v),
+                )
+
+    # 2. Index defensive Second Spectrum matchup logs by (day_int, team, norm_name)
+    md_map: dict[tuple[int, str, str], tuple[float, float, float, float, float, float, float]] = {}
+    if matchups_def is not None and not matchups_def.empty:
+        md = matchups_def.copy()
+        md["gdate"] = pd.to_datetime(md["gdate"], errors="coerce").dt.normalize()
+        md = md[md["gdate"].notna()].copy()
+        if not md.empty:
+            md["team"] = md["def_team_tricode"].map(lambda x: normalize_team_abbr(x, league=league))
+            md["pn"] = md["def_name"].map(_norm_player_name)
+            for c in ("def_poss", "dfgm", "dfga", "dfg3m", "dfg3a", "tov_forced", "sfouls_comm"):
+                md[c] = pd.to_numeric(md[c], errors="coerce").fillna(0.0) if c in md.columns else 0.0
+            md_days = md["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+            for d_i, tm, pn, dp, fm, fa, f3m, f3a, tf, sf in zip(
+                md_days, md["team"], md["pn"],
+                md["def_poss"], md["dfgm"], md["dfga"], md["dfg3m"], md["dfg3a"],
+                md["tov_forced"], md["sfouls_comm"],
+            ):
+                f2m = max(0.0, float(fm) - float(f3m))
+                f2a = max(0.0, float(fa) - float(f3a))
+                md_map[(int(d_i), str(tm), str(pn))] = (
+                    float(dp), f2m, f2a, float(f3m), float(f3a), float(tf), float(sf),
+                )
+
+    # 3. Clean player boxscore & static bio lookup
+    pb = clean_player_box(player_box, schedule=schedule, league=league)
+    pb_act = pb[~pb["dnp"]].sort_values(["gdate", "game_id", "athlete_id"]).reset_index(drop=True)
+    pb_days = pb_act["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+    pb_teams = pb_act["team"].to_numpy()
+    pb_aids = pb_act["athlete_id"].to_numpy()
+    pb_pns = pb_act["athlete_display_name"].map(_norm_player_name).to_numpy()
+
+    mins = pb_act["minutes"].to_numpy(dtype=np.float64)
+    stls = pb_act["steals"].to_numpy(dtype=np.float64)
+    blks = pb_act["blocks"].to_numpy(dtype=np.float64)
+    drebs = pb_act["defensive_rebounds"].to_numpy(dtype=np.float64)
+    pfs = pb_act["fouls"].to_numpy(dtype=np.float64)
+
+    uniq_a, aid_idx = np.unique(pb_aids, return_inverse=True)
+    n_p = len(uniq_a)
+
+    # Static player height & weight vectors indexed by aid_idx
+    p_ht = np.full(n_p, float(lg["height_in"]), dtype=np.float64)
+    p_wt = np.full(n_p, float(lg["weight_lb"]), dtype=np.float64)
+    if player_core is not None and not player_core.empty:
+        bio = build_player_bio_table(player_core, league=league)
+        ht_map = dict(zip(bio["athlete_id"].astype(str), bio["height_in"]))
+        wt_map = dict(zip(bio["athlete_id"].astype(str), bio["weight_lb"]))
+        for i_p, aid in enumerate(uniq_a):
+            hv = ht_map.get(str(aid), np.nan)
+            wv = wt_map.get(str(aid), np.nan)
+            if pd.notna(hv) and np.isfinite(float(hv)):
+                p_ht[i_p] = float(hv)
+            if pd.notna(wv) and np.isfinite(float(wv)):
+                p_wt[i_p] = float(wv)
+
+    # Decayed accumulators (strictly < gdate)
+    d_g = 0.5 ** (1.0 / max(1.0, float(half_life_games)))
+    b_min = np.zeros(n_p, dtype=np.float64)
+    b_stl = np.zeros(n_p, dtype=np.float64)
+    b_blk = np.zeros(n_p, dtype=np.float64)
+    b_dreb = np.zeros(n_p, dtype=np.float64)
+    b_pf = np.zeros(n_p, dtype=np.float64)
+
+    h_min = np.zeros(n_p, dtype=np.float64)
+    h_defl = np.zeros(n_p, dtype=np.float64)
+    h_chg = np.zeros(n_p, dtype=np.float64)
+    h_dloose = np.zeros(n_p, dtype=np.float64)
+    h_cont2 = np.zeros(n_p, dtype=np.float64)
+    h_cont3 = np.zeros(n_p, dtype=np.float64)
+    h_dbox = np.zeros(n_p, dtype=np.float64)
+
+    m_poss = np.zeros(n_p, dtype=np.float64)
+    m_fg2m = np.zeros(n_p, dtype=np.float64)
+    m_fg2a = np.zeros(n_p, dtype=np.float64)
+    m_fg3m = np.zeros(n_p, dtype=np.float64)
+    m_fg3a = np.zeros(n_p, dtype=np.float64)
+    m_tov = np.zeros(n_p, dtype=np.float64)
+    m_sf = np.zeros(n_p, dtype=np.float64)
+
+    # Frozen shrinkage prior rates (per minute / per shot / per poss)
+    k_min = 400.0
+    k_fg2 = 160.0
+    k_fg3 = 200.0
+    k_pos = 800.0
+
+    r_stl = float(lg["stl_48"]) / reg_min
+    r_blk = float(lg["blk_48"]) / reg_min
+    r_dreb = float(lg["dreb_48"]) / reg_min
+    r_pf = float(lg["pf_48"]) / reg_min
+    r_defl = float(lg["defl_48"]) / reg_min
+    r_chg = float(lg["chg_48"]) / reg_min
+    r_dloose = float(lg["dloose_48"]) / reg_min
+    r_cont2 = float(lg["cont2_48"]) / reg_min
+    r_cont3 = float(lg["cont3_48"]) / reg_min
+    r_dbox = float(lg["dbox_48"]) / reg_min
+    r_fg2 = float(lg["m_dfg2"])
+    r_fg3 = float(lg["m_dfg3"])
+    r_tov = float(lg["m_tov_100"]) / 100.0
+    r_sf = float(lg["m_sf_100"]) / 100.0
+    r_fg2a = float(lg["m_fg2a_100"]) / 100.0
+
+    n = len(pb_act)
+    out_prior = np.empty(n, dtype=np.float64)
+    out_blk48 = np.empty(n, dtype=np.float64)
+    out_dfg2 = np.empty(n, dtype=np.float64)
+    out_fg2a100 = np.empty(n, dtype=np.float64)
+    matched_h = 0
+    matched_m = 0
+
+    chg = np.flatnonzero(np.concatenate(([True], pb_days[1:] != pb_days[:-1], [True])))
+    for bi in range(len(chg) - 1):
+        lo, hi = int(chg[bi]), int(chg[bi + 1])
+        sl = aid_idx[lo:hi]
+
+        # Strictly pre-date shrunk raw-unit features
+        bm_den = b_min[sl] + k_min
+        f_stl = reg_min * (b_stl[sl] + k_min * r_stl) / bm_den
+        f_blk = reg_min * (b_blk[sl] + k_min * r_blk) / bm_den
+        f_dreb = reg_min * (b_dreb[sl] + k_min * r_dreb) / bm_den
+        f_pf = reg_min * (b_pf[sl] + k_min * r_pf) / bm_den
+
+        hm_den = h_min[sl] + k_min
+        f_defl = reg_min * (h_defl[sl] + k_min * r_defl) / hm_den
+        f_chg = reg_min * (h_chg[sl] + k_min * r_chg) / hm_den
+        f_dloose = reg_min * (h_dloose[sl] + k_min * r_dloose) / hm_den
+        f_cont2 = reg_min * (h_cont2[sl] + k_min * r_cont2) / hm_den
+        f_cont3 = reg_min * (h_cont3[sl] + k_min * r_cont3) / hm_den
+        f_dbox = reg_min * (h_dbox[sl] + k_min * r_dbox) / hm_den
+
+        mp_den = m_poss[sl] + k_pos
+        f_dfg2 = (m_fg2m[sl] + k_fg2 * r_fg2) / (m_fg2a[sl] + k_fg2)
+        f_dfg3 = (m_fg3m[sl] + k_fg3 * r_fg3) / (m_fg3a[sl] + k_fg3)
+        f_tov100 = 100.0 * (m_tov[sl] + k_pos * r_tov) / mp_den
+        f_sf100 = 100.0 * (m_sf[sl] + k_pos * r_sf) / mp_den
+        f_fg2a100 = 100.0 * (m_fg2a[sl] + k_pos * r_fg2a) / mp_den
+
+        pred = (
+            w["stl_48"] * (f_stl - m_ctr["stl_48"])
+            + w["blk_48"] * (f_blk - m_ctr["blk_48"])
+            + w["dreb_48"] * (f_dreb - m_ctr["dreb_48"])
+            + w["pf_48"] * (f_pf - m_ctr["pf_48"])
+            + w["height_in"] * (p_ht[sl] - m_ctr["height_in"])
+            + w["weight_lb"] * (p_wt[sl] - m_ctr["weight_lb"])
+            + w["defl_48"] * (f_defl - m_ctr["defl_48"])
+            + w["chg_48"] * (f_chg - m_ctr["chg_48"])
+            + w["dloose_48"] * (f_dloose - m_ctr["dloose_48"])
+            + w["cont2_48"] * (f_cont2 - m_ctr["cont2_48"])
+            + w["cont3_48"] * (f_cont3 - m_ctr["cont3_48"])
+            + w["dbox_48"] * (f_dbox - m_ctr["dbox_48"])
+            + w["m_dfg2"] * (f_dfg2 - m_ctr["m_dfg2"])
+            + w["m_dfg3"] * (f_dfg3 - m_ctr["m_dfg3"])
+            + w["m_tov_100"] * (f_tov100 - m_ctr["m_tov_100"])
+            + w["m_sf_100"] * (f_sf100 - m_ctr["m_sf_100"])
+            + w["m_fg2a_100"] * (f_fg2a100 - m_ctr["m_fg2a_100"])
+        )
+        out_prior[lo:hi] = np.clip(pred, -6.0, 6.0)
+        out_blk48[lo:hi] = f_blk
+        out_dfg2[lo:hi] = f_dfg2
+        out_fg2a100[lo:hi] = f_fg2a100
+
+        # Strictly post-date updates ONLY AFTER gdate completes
+        for idx in range(lo, hi):
+            m = mins[idx]
+            if m <= 0.0:
+                continue
+            pi = int(aid_idx[idx])
+            b_min[pi] = d_g * b_min[pi] + m
+            b_stl[pi] = d_g * b_stl[pi] + stls[idx]
+            b_blk[pi] = d_g * b_blk[pi] + blks[idx]
+            b_dreb[pi] = d_g * b_dreb[pi] + drebs[idx]
+            b_pf[pi] = d_g * b_pf[pi] + pfs[idx]
+
+            day_i = int(pb_days[idx])
+            tm = str(pb_teams[idx])
+            pn = str(pb_pns[idx])
+
+            hv = h_map.get((day_i, tm, pn)) or h_map.get((day_i - 1, tm, pn)) or h_map.get((day_i + 1, tm, pn))
+            if hv is not None:
+                matched_h += 1
+                h_min[pi] = d_g * h_min[pi] + m
+                h_defl[pi] = d_g * h_defl[pi] + hv[0]
+                h_chg[pi] = d_g * h_chg[pi] + hv[1]
+                h_dloose[pi] = d_g * h_dloose[pi] + hv[2]
+                h_cont2[pi] = d_g * h_cont2[pi] + hv[3]
+                h_cont3[pi] = d_g * h_cont3[pi] + hv[4]
+                h_dbox[pi] = d_g * h_dbox[pi] + hv[5]
+
+            mv = md_map.get((day_i, tm, pn)) or md_map.get((day_i - 1, tm, pn)) or md_map.get((day_i + 1, tm, pn))
+            if mv is not None:
+                matched_m += 1
+                m_poss[pi] = d_g * m_poss[pi] + mv[0]
+                m_fg2m[pi] = d_g * m_fg2m[pi] + mv[1]
+                m_fg2a[pi] = d_g * m_fg2a[pi] + mv[2]
+                m_fg3m[pi] = d_g * m_fg3m[pi] + mv[3]
+                m_fg3a[pi] = d_g * m_fg3a[pi] + mv[4]
+                m_tov[pi] = d_g * m_tov[pi] + mv[5]
+                m_sf[pi] = d_g * m_sf[pi] + mv[6]
+
+    df_out = pd.DataFrame({
+        "game_id": pb_act["game_id"].to_numpy(),
+        "season": pb_act["season"].to_numpy(dtype=np.int32),
+        "gdate": pb_act["gdate"].to_numpy(),
+        "team": pb_teams,
+        "athlete_id": pb_aids,
+        "unified_def_prior": out_prior,
+        "u_blk_48": out_blk48,
+        "u_m_dfg2": out_dfg2,
+        "u_m_fg2a_100": out_fg2a100,
+    })
+    df_out.attrs["hustle_match_rate"] = round(matched_h / max(1, n), 4)
+    df_out.attrs["matchup_match_rate"] = round(matched_m / max(1, n), 4)
     return df_out
