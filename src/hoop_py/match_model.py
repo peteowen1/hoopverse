@@ -30,6 +30,7 @@ from .constants import (
     HIGH_ALTITUDE_TEAMS,
     arena_info,
     clean_team_box,
+    extract_schedule_day_events,
     get_league_config,
     haversine_km,
 )
@@ -334,6 +335,9 @@ def build_nba_match_features(
     # Strictly causal rest, B2B, 3-in-4, travel distance & altitude (fast NumPy slice iteration)
     tm_dates: dict[str, list[int]] = defaultdict(list)
     tm_prev_venue: dict[str, tuple[float, float, float, float]] = {}
+    sc_events = extract_schedule_day_events(schedule, league=league)
+    sc_ptr = 0
+    n_sc = len(sc_events)
 
     gdays = m["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
     hts = m["home_team"].to_numpy()
@@ -352,6 +356,16 @@ def build_nba_match_features(
     for b_i in range(len(change_idx) - 1):
         lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
         day_int = int(gdays[lo])
+
+        # Incorporate any strictly prior (< day_int) scheduled games whose boxscores have not yet synced
+        while sc_ptr < n_sc and sc_events[sc_ptr][0] < day_int:
+            sc_day, sc_ht, sc_at, sc_neut, sc_city = sc_events[sc_ptr]
+            sc_ptr += 1
+            sc_vinfo = arena_info(sc_ht, neutral_city=(sc_city if sc_neut else None), league=league)
+            for sc_tm in (sc_ht, sc_at):
+                if (not tm_dates[sc_tm]) or tm_dates[sc_tm][-1] < sc_day:
+                    tm_dates[sc_tm].append(sc_day)
+                    tm_prev_venue[sc_tm] = sc_vinfo
         for idx in range(lo, hi):
             ht = str(hts[idx]); at = str(ats[idx])
             is_n = bool(neuts[idx])

@@ -272,6 +272,59 @@ def clean_schedule(schedule: pd.DataFrame | None, *, league: str = "nba") -> pd.
     return sc[["game_id", "game_minutes", "neutral_site", "venue_city", "is_playoffs", "is_play_in", "is_nba_cup"]]
 
 
+def extract_schedule_day_events(
+    schedule: pd.DataFrame | None,
+    *,
+    league: str = "nba",
+) -> list[tuple[int, str, str, bool, str]]:
+    """Return sorted ``(day_int, home_team, away_team, neutral_site, venue_city)`` tuples from ``schedule``.
+
+    Used by ``match_model.py`` and ``player_props.py`` so live upcoming games still receive exact
+    strictly-causal (< day_int) rest, B2B, 3-in-4, and Haversine travel features even when
+    yesterday's completed boxscores have not yet synced into ``team_box`` / ``player_box``.
+    Excludes postponed/canceled and exhibition games.
+    """
+    if schedule is None or schedule.empty or "game_date" not in schedule.columns:
+        return []
+    h_col = "home_abbreviation" if "home_abbreviation" in schedule.columns else ("home_team" if "home_team" in schedule.columns else None)
+    a_col = "away_abbreviation" if "away_abbreviation" in schedule.columns else ("away_team" if "away_team" in schedule.columns else None)
+    if h_col is None or a_col is None:
+        return []
+
+    lcfg = get_league_config(league)
+    valid_teams = lcfg["teams"]
+    sc = schedule.copy()
+    if "game_id" in sc.columns:
+        sc = sc.drop_duplicates("game_id")
+    sc["gdate"] = pd.to_datetime(sc["game_date"], errors="coerce").dt.normalize()
+    sc = sc[sc["gdate"].notna()].copy()
+    if "season_type" in sc.columns:
+        sc = sc[pd.to_numeric(sc["season_type"], errors="coerce").isin([2, 3, 5])].copy()
+    if "status_type_name" in sc.columns:
+        st_nm = sc["status_type_name"].fillna("").astype(str).str.upper()
+        sc = sc[~st_nm.isin(["STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_CANCELLED"])].copy()
+    if sc.empty:
+        return []
+
+    ht_s = sc[h_col].map(lambda x: normalize_team_abbr(x, league=league))
+    at_s = sc[a_col].map(lambda x: normalize_team_abbr(x, league=league))
+    keep = ht_s.isin(valid_teams) & at_s.isin(valid_teams)
+    if not bool(keep.any()):
+        return []
+    sc = sc.loc[keep].copy()
+    ht_arr = ht_s.loc[keep].to_numpy()
+    at_arr = at_s.loc[keep].to_numpy()
+    days = sc["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
+    neuts = sc["neutral_site"].fillna(False).astype(bool).to_numpy() if "neutral_site" in sc.columns else np.zeros(len(sc), dtype=bool)
+    vcities = sc["venue_address_city"].fillna("").astype(str).to_numpy() if "venue_address_city" in sc.columns else np.full(len(sc), "", dtype=object)
+
+    order = np.argsort(days, kind="mergesort")
+    return [
+        (int(days[i]), str(ht_arr[i]), str(at_arr[i]), bool(neuts[i]), str(vcities[i]))
+        for i in order
+    ]
+
+
 def clean_team_box(
     team_box: pd.DataFrame,
     schedule: pd.DataFrame | None = None,
