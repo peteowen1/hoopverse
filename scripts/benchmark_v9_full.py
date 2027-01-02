@@ -201,6 +201,7 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
     feat = build_causal_nba_player_features(
         pb_p, tb, sc_p, league=league, team_ratings=tr, match_preds=mp_oof,
         player_xrapm=xrapm, pbp_epv_ratings=c_epv, team_xrapm=xr_rost, bio_df=bio, hustle_df=hustle,
+        referee_games=game_refs,
     )
     pm_c = fit_nba_player_prop_models(feat, train_max_season=train_max_szn, train_min_season=2019, mode="confirmed", min_rotation_cut=rot_cut)
     ev_c = evaluate_nba_player_props_oos(pm_c, feat, test_min_season=test_min_szn, min_rotation_cut=rot_cut)
@@ -234,7 +235,7 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
         feat_t60 = build_causal_nba_player_features(
             pb[pb["season"] >= 2019].copy(), tb, sc[sc["season"] >= 2019].copy(), league="nba",
             team_ratings=tr, match_preds=mp_oof, player_xrapm=xrapm, pbp_epv_ratings=c_epv,
-            team_xrapm=xr_rost, bio_df=bio, hustle_df=hustle, pretip_injuries=pretip_60,
+            team_xrapm=xr_rost, bio_df=bio, hustle_df=hustle, referee_games=game_refs, pretip_injuries=pretip_60,
         )
         pm_t60 = fit_nba_player_prop_models(feat_t60, train_max_season=train_max_szn, train_min_season=2020, mode="pre_lineup", min_rotation_cut=rot_cut)
         ev_t60 = evaluate_nba_player_props_oos(pm_t60, feat_t60, test_min_season=test_min_szn, min_rotation_cut=rot_cut)
