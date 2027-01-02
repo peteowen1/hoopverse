@@ -897,4 +897,99 @@ def test_wnba_league_aware_totals_and_pace_defaults() -> None:
     assert mm_wnba.spread_cal_scale == 1.35 and mm_wnba.total_cal_scale == 2.50
 
 
+def test_unsynced_prior_day_schedule_populates_b2b_and_travel() -> None:
+    """When yesterday's game is in schedule (not postponed) but boxscores haven't synced yet,
+    both match_model and player_props must still detect exact B2B, rest, and travel features."""
+    # Team box has ONLY Dec 30 and Jan 2 (Jan 1 UTAH vs BOS boxscore hasn't landed yet!)
+    tb = pd.DataFrame([
+        {
+            "game_id": "G1", "season": 2027, "season_type": 2, "game_date": "2026-12-30",
+            "team_abbreviation": "OKC", "opponent_team_abbreviation": "MIA", "team_home_away": "home",
+            "team_score": 115, "opponent_team_score": 105,
+            "field_goals_made": 42, "field_goals_attempted": 88,
+            "three_point_field_goals_made": 14, "three_point_field_goals_attempted": 35,
+            "free_throws_made": 17, "free_throws_attempted": 20,
+            "offensive_rebounds": 10, "defensive_rebounds": 34, "total_rebounds": 44,
+            "turnovers": 12, "total_turnovers": 12,
+        },
+        {
+            "game_id": "G1", "season": 2027, "season_type": 2, "game_date": "2026-12-30",
+            "team_abbreviation": "MIA", "opponent_team_abbreviation": "OKC", "team_home_away": "away",
+            "team_score": 105, "opponent_team_score": 115,
+            "field_goals_made": 38, "field_goals_attempted": 86,
+            "three_point_field_goals_made": 12, "three_point_field_goals_attempted": 34,
+            "free_throws_made": 17, "free_throws_attempted": 22,
+            "offensive_rebounds": 9, "defensive_rebounds": 32, "total_rebounds": 41,
+            "turnovers": 14, "total_turnovers": 14,
+        },
+        {
+            "game_id": "G3", "season": 2027, "season_type": 2, "game_date": "2027-01-02",
+            "team_abbreviation": "OKC", "opponent_team_abbreviation": "UTAH", "team_home_away": "home",
+            "team_score": 0, "opponent_team_score": 0,
+            "field_goals_made": 0, "field_goals_attempted": 88,
+            "three_point_field_goals_made": 0, "three_point_field_goals_attempted": 35,
+            "free_throws_made": 0, "free_throws_attempted": 22,
+            "offensive_rebounds": 10, "defensive_rebounds": 33, "total_rebounds": 43,
+            "turnovers": 13, "total_turnovers": 14,
+        },
+        {
+            "game_id": "G3", "season": 2027, "season_type": 2, "game_date": "2027-01-02",
+            "team_abbreviation": "UTAH", "opponent_team_abbreviation": "OKC", "team_home_away": "away",
+            "team_score": 0, "opponent_team_score": 0,
+            "field_goals_made": 0, "field_goals_attempted": 88,
+            "three_point_field_goals_made": 0, "three_point_field_goals_attempted": 35,
+            "free_throws_made": 0, "free_throws_attempted": 22,
+            "offensive_rebounds": 10, "defensive_rebounds": 33, "total_rebounds": 43,
+            "turnovers": 13, "total_turnovers": 14,
+        },
+    ])
+    sc = pd.DataFrame([
+        {"game_id": "G1", "season_type": 2, "game_date": "2026-12-30", "home_abbreviation": "OKC", "away_abbreviation": "MIA", "status_type_name": "STATUS_FINAL", "neutral_site": False, "venue_address_city": "Oklahoma City"},
+        {"game_id": "G2", "season_type": 2, "game_date": "2027-01-01", "home_abbreviation": "UTAH", "away_abbreviation": "BOS", "status_type_name": "STATUS_SCHEDULED", "neutral_site": False, "venue_address_city": "Salt Lake City"},
+        {"game_id": "G2_PPD", "season_type": 2, "game_date": "2027-01-01", "home_abbreviation": "OKC", "away_abbreviation": "DEN", "status_type_name": "STATUS_POSTPONED", "neutral_site": False, "venue_address_city": "Oklahoma City"},
+        {"game_id": "G3", "season_type": 2, "game_date": "2027-01-02", "home_abbreviation": "OKC", "away_abbreviation": "UTAH", "status_type_name": "STATUS_SCHEDULED", "neutral_site": False, "venue_address_city": "Oklahoma City"},
+    ])
+    mdf = build_nba_match_features(tb, schedule=sc, league="nba")
+    g3 = mdf[mdf["game_id"] == "G3"].iloc[0]
+    # UTAH played Jan 1 -> B2B (rest=1) and flew SLC -> OKC; OKC's Jan 1 game was POSTPONED -> NOT B2B (rest=3)!
+    assert g3["a_is_b2b"] == 1.0 and g3["a_rest"] == 1.0
+    assert g3["h_is_b2b"] == 0.0 and g3["h_rest"] == 3.0
+    assert g3["b2b_diff"] == 1.0
+    assert g3["travel_log_diff"] > 5.0  # SLC -> OKC (~1400 km) vs OKC at home (0 km)
+
+    # Player props also detects UTAH B2B on Jan 2 even though Jan 1 player_box is absent
+    pb = pd.DataFrame([
+        {
+            "game_id": "G3", "season": 2027, "season_type": 2, "game_date": "2027-01-02",
+            "athlete_id": "U1", "athlete_display_name": "Jazz Guard", "athlete_position_abbreviation": "G",
+            "team_abbreviation": "UTAH", "opponent_team_abbreviation": "OKC", "home_away": "away",
+            "starter": True, "did_not_play": False, "reason": "", "minutes": 30.0,
+            "points": 15.0, "rebounds": 4.0, "offensive_rebounds": 1.0, "defensive_rebounds": 3.0,
+            "assists": 4.0, "steals": 1.0, "blocks": 0.0,
+            "three_point_field_goals_made": 2.0, "three_point_field_goals_attempted": 5.0,
+            "field_goals_made": 6.0, "field_goals_attempted": 12.0,
+            "free_throws_made": 1.0, "free_throws_attempted": 2.0,
+            "turnovers": 2.0, "fouls": 2.0, "plus_minus": -5.0,
+        },
+        {
+            "game_id": "G3", "season": 2027, "season_type": 2, "game_date": "2027-01-02",
+            "athlete_id": "O1", "athlete_display_name": "Thunder Guard", "athlete_position_abbreviation": "G",
+            "team_abbreviation": "OKC", "opponent_team_abbreviation": "UTAH", "home_away": "home",
+            "starter": True, "did_not_play": False, "reason": "", "minutes": 32.0,
+            "points": 28.0, "rebounds": 5.0, "offensive_rebounds": 1.0, "defensive_rebounds": 4.0,
+            "assists": 6.0, "steals": 2.0, "blocks": 0.0,
+            "three_point_field_goals_made": 2.0, "three_point_field_goals_attempted": 5.0,
+            "field_goals_made": 10.0, "field_goals_attempted": 18.0,
+            "free_throws_made": 6.0, "free_throws_attempted": 7.0,
+            "turnovers": 2.0, "fouls": 2.0, "plus_minus": 10.0,
+        },
+    ])
+    pf = build_causal_nba_player_features(pb, schedule=sc, league="nba", include_pair_elasticity=False)
+    u1 = pf[pf["athlete_id"] == "U1"].iloc[0]
+    o1 = pf[pf["athlete_id"] == "O1"].iloc[0]
+    assert u1["is_b2b"] == 1.0 and u1["days_rest_clip"] == 1.0
+    assert o1["is_b2b"] == 0.0 and o1["days_rest_clip"] == 3.0
+
+
+
 

@@ -44,6 +44,7 @@ except Exception:  # pragma: no cover
 from .constants import (
     HIGH_ALTITUDE_TEAMS,
     clean_player_box,
+    extract_schedule_day_events,
     get_league_config,
 )
 from .ratings import (
@@ -656,10 +657,22 @@ def build_causal_nba_player_features(
     change_idx = np.flatnonzero(np.concatenate(([True], gdays[1:] != gdays[:-1], [True])))
     cursor = 0
     kf_m, ks_m, kc_m = 75.0, 220.0, 500.0
+    sc_events = extract_schedule_day_events(schedule, league=league)
+    sc_ptr = 0
+    n_sc = len(sc_events)
 
     for b_i in range(len(change_idx) - 1):
         lo, hi = int(change_idx[b_i]), int(change_idx[b_i + 1])
         day_int = int(gdays[lo])
+
+        # Incorporate any strictly prior (< day_int) scheduled games whose boxscores have not yet synced
+        while sc_ptr < n_sc and sc_events[sc_ptr][0] < day_int:
+            sc_day, sc_ht, sc_at, _sc_neut, _sc_city = sc_events[sc_ptr]
+            sc_ptr += 1
+            for sc_tm in (sc_ht, sc_at):
+                ti_sc = team_idx_map.get(sc_tm)
+                if ti_sc is not None and ((not tm_dates[ti_sc]) or tm_dates[ti_sc][-1] < sc_day):
+                    tm_dates[ti_sc].append(sc_day)
 
         active_by_gt: dict[tuple[str, int], set[int]] = defaultdict(set)
         inj_by_gt: dict[tuple[str, int], set[int]] = defaultdict(set)
