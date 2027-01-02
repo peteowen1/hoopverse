@@ -16,17 +16,22 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from hoop_py import (
     NBA_CACHE_DIR,
     WNBA_CACHE_DIR,
+    XRAPMConfig,
     build_causal_hustle_ratings,
     build_causal_pbp_epv_player_ratings,
     build_causal_player_impact_and_roster,
     build_causal_team_ratings,
     build_causal_team_xrapm_roster,
+    build_causal_unified_def_prior,
+    build_causal_unified_off_prior,
     build_causal_xrapm_ratings,
     build_nba_match_features,
     fit_epv_model,
     fit_shot_dual_track_model,
     load_league_cache,
+    load_league_player_core,
     load_nba_hustle_cache,
+    load_nba_matchups_cache,
     load_or_extract_pbp_stints,
     load_prepared_pbp,
 )
@@ -52,7 +57,27 @@ def main() -> None:
     stints, _ = load_or_extract_pbp_stints("nba", seasons=list(range(2015, 2028)))
     pg_epv = pd.read_parquet(NBA_CACHE_DIR / "per_game_epv_nba_2021_2027.parquet")
     c_epv = build_causal_pbp_epv_player_ratings(pg_epv, pb16, sc16, league="nba")
-    xrapm = build_causal_xrapm_ratings(stints, pb16, player_impact=p_imp, pbp_epv_ratings=c_epv, schedule=sc16, league="nba")
+    core_nba = load_league_player_core("nba")
+    gh, gl = load_nba_hustle_cache()
+    _, md = load_nba_matchups_cache()
+    pb18, sc18 = pb[pb["season"] >= 2018].copy(), sc[sc["season"] >= 2018].copy()
+    u_off = build_causal_unified_off_prior(pb18, player_core=core_nba if not core_nba.empty else None, schedule=sc18, league="nba")
+    u_def = (
+        build_causal_unified_def_prior(pb18, gh, gl, md, player_core=core_nba if not core_nba.empty else None, schedule=sc18, league="nba")
+        if (not gh.empty and not gl.empty and not md.empty)
+        else None
+    )
+    xr_cfg = XRAPMConfig(
+        prior_off_unified_weight=1.0,
+        prior_def_unified_weight=1.0 if u_def is not None else 0.0,
+        ridge_lambda_off=8000.0,
+        ridge_lambda_def=8000.0 if u_def is not None else 3500.0,
+    )
+    xrapm = build_causal_xrapm_ratings(
+        stints, pb16, player_impact=p_imp, pbp_epv_ratings=c_epv,
+        unified_def_prior=u_def, unified_off_prior=u_off,
+        schedule=sc16, league="nba", config=xr_cfg,
+    )
     xr_rost = build_causal_team_xrapm_roster(pb16, xrapm, pbp_epv_df=c_epv, schedule=sc16, league="nba")
     # Save unfiltered latest player xRAPM (incl. low-game injured stars) for fast daily --refresh-futures
     xr_lat_all = (
@@ -102,7 +127,6 @@ def main() -> None:
 
     # 4. Half-Court vs Transition + xReb Box-Out Credit (NBA)
     print(f"\n=== 4. HALF-COURT VS TRANSITION & xREB BOX-OUT CREDIT (NBA & WNBA) [{time.perf_counter()-t0:.1f}s] ===")
-    gh, gl = load_nba_hustle_cache()
     hustle = build_causal_hustle_ratings(pb16, gh, gl, schedule=sc16, league="nba")
     hc_nba = build_halfcourt_transition_and_xreb(pbp_nba, sm_nba, pb, sc, hustle_df=hustle, league="nba", seasons=list(range(2021, 2028)))
     hc_nba.to_csv(NBA_CACHE_DIR / "v9_nba_hc_trans_xreb.csv", index=False)
