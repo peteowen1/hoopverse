@@ -355,3 +355,74 @@ def test_merge_and_write_table_harmonizes_mixed_dtypes_and_deduplicates(tmp_path
     # Deduplicated keep='last' updated game 401909090 to 31.0
     assert float(res.loc[res["game_id"] == 401909090, "points"].iloc[0]) == 31.0
     assert set(res["game_id"].astype(int).tolist()) == {401909090, 401910233}
+
+
+def test_shadow_clv_grader_and_release_staging(tmp_path: pathlib.Path):
+    import importlib.util
+
+    def _load_script(name: str, rel: str):
+        p = pathlib.Path(__file__).resolve().parents[1] / rel
+        spec = importlib.util.spec_from_file_location(name, p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    audit_mod = _load_script("audit_shadow_clv", "scripts/audit_shadow_clv.py")
+    pub_mod = _load_script("publish_swish_data_release", "scripts/publish_swish_data_release.py")
+
+    # 1. Pure shadow grader test (checks open_earliest vs latest_pregame vs confirmed_t30 & excludes post-tipoff)
+    records = [
+        {
+            "generated_at_utc": "2027-01-01T10:00:00Z",
+            "model_version": "v9.6",
+            "matches": [
+                {"game_id": "401999001", "away_team": "BOS", "home_team": "DEN", "minutes_to_tipoff": 600.0, "lineups_confirmed": False, "pred_margin": 4.0, "pred_margin_sd": 13.0, "p_home_win": 0.62, "pred_total": 220.0},
+            ],
+            "player_points": [
+                {"game_id": "401999001", "athlete_id": "3112335", "player_name": "Nikola Jokic", "team": "DEN", "minutes_to_tipoff": 600.0, "pred_minutes": 35.0, "pred_points": 26.0, "pred_points_sd": 7.0, "pred_pra": 48.0},
+            ],
+        },
+        {
+            "generated_at_utc": "2027-01-01T19:35:00Z",
+            "model_version": "v9.6",
+            "matches": [
+                {"game_id": "401999001", "away_team": "BOS", "home_team": "DEN", "minutes_to_tipoff": 25.0, "lineups_confirmed": True, "pred_margin": 6.0, "pred_margin_sd": 12.5, "p_home_win": 0.68, "pred_total": 218.0},
+            ],
+            "player_points": [
+                {"game_id": "401999001", "athlete_id": "3112335", "player_name": "Nikola Jokic", "team": "DEN", "minutes_to_tipoff": 25.0, "pred_minutes": 36.0, "pred_points": 28.0, "pred_points_sd": 7.0, "pred_pra": 50.0},
+            ],
+        },
+        {
+            "generated_at_utc": "2027-01-01T20:15:00Z",
+            "model_version": "v9.6",
+            "matches": [
+                {"game_id": "401999001", "away_team": "BOS", "home_team": "DEN", "minutes_to_tipoff": -15.0, "lineups_confirmed": True, "pred_margin": 20.0, "pred_margin_sd": 12.0, "p_home_win": 0.99, "pred_total": 230.0},
+            ],
+            "player_points": [],
+        },
+    ]
+    tb = pd.DataFrame([
+        {"game_id": 401999001, "team_home_away": "home", "is_home": True, "team_score": 112, "opponent_team_score": 104},
+        {"game_id": 401999001, "team_home_away": "away", "is_home": False, "team_score": 104, "opponent_team_score": 112},
+    ])
+    pb = pd.DataFrame([
+        {"game_id": 401999001, "athlete_id": 3112335, "minutes": 36.0, "points": 30.0, "rebounds": 12.0, "assists": 10.0, "dnp": False},
+    ])
+    rep = audit_mod.grade_shadow_slate_log(records, tb, pb)
+    assert rep["match_slices"]["open_earliest"]["margin_mae"] == 4.0  # |4 - 8|
+    assert rep["match_slices"]["latest_pregame"]["margin_mae"] == 2.0  # |6 - 8| (post-tipoff -15m excluded!)
+    assert rep["match_slices"]["confirmed_t30"]["n_settled"] == 1
+    assert rep["player_slices"]["confirmed_t30"]["pts_mae"] == 2.0  # |28 - 30|
+
+    # 2. Release staging test (filters multi-season tables to target season cleanly + writes manifest.json)
+    cdir = tmp_path / "cache"
+    sdir = tmp_path / "stage"
+    cdir.mkdir()
+    pd.DataFrame({"game_id": [1], "season": [2027], "game_date": [dt.date(2027, 1, 1)]}).to_parquet(cdir / "team_box_2027.parquet", index=False)
+    pd.DataFrame({"game_id": ["00225", "00226"], "season": [2026, 2027], "game_date": ["2026-01-01", "2027-01-01"]}).to_parquet(cdir / "nba_team_game_logs_all.parquet", index=False)
+    out_dir, man = pub_mod.stage_season_release_assets(league="nba", season=2027, cache_dir=cdir, stage_dir=sdir)
+    assert (out_dir / "manifest.json").exists()
+    gl_27 = pd.read_parquet(out_dir / "nba_team_game_logs_2027.parquet")
+    assert len(gl_27) == 1 and int(gl_27["season"].iloc[0]) == 2027
+    assert len(man["assets"]) == 2
+
