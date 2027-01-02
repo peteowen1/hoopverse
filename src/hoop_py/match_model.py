@@ -549,6 +549,8 @@ def _chronological_oof_resid_sds(
     tr: pd.DataFrame,
     Xm: np.ndarray,
     ym: np.ndarray,
+    yw: np.ndarray,
+    Xs: np.ndarray,
     Xt: np.ndarray,
     yt_resid: np.ndarray,
     wt_obs: np.ndarray,
@@ -558,15 +560,17 @@ def _chronological_oof_resid_sds(
     use_huber_totals: bool,
     mgn_in_sd: float,
     tot_in_sd: float,
-) -> tuple[float, float]:
-    """Compute strictly chronological expanding OOF margin & total residual SDs inside ``tr``.
+) -> tuple[float, float, float]:
+    """Compute strictly chronological expanding OOF margin/total residual SDs and win-prob temperature inside ``tr``.
 
-    Eliminates the ~5-8% in-sample residual SD underestimation on modern windows (e.g. T-60m
-    2020+), falling back gracefully to in-sample SDs on tiny synthetic datasets.
+    Eliminates both the ~5-8% in-sample residual SD underestimation on modern windows AND the
+    ~10% in-sample ``wp_cal_scale`` overconfidence bias on favorites (fitting ``wp_cal`` on
+    in-sample ``pm_tr`` previously shrank ``sd`` back down by ~0.87x, producing +3% favorite
+    overconfidence). Falls back gracefully to ``(mgn_in_sd, tot_in_sd, 1.0)`` on tiny datasets.
     """
     n = len(tr)
     if n < 80:
-        return mgn_in_sd, tot_in_sd
+        return mgn_in_sd, tot_in_sd, 1.0
 
     szn_arr = tr["season"].to_numpy(dtype=np.int64)
     szns = sorted(int(s) for s in np.unique(szn_arr))
@@ -596,12 +600,32 @@ def _chronological_oof_resid_sds(
                 folds.append((tr_m, va_m))
 
     mgn_oof_errs: list[np.ndarray] = []
+    mgn_oof_preds: list[np.ndarray] = []
+    mgn_oof_sd_mults: list[np.ndarray] = []
+    mgn_oof_wins: list[np.ndarray] = []
     tot_oof_errs: list[np.ndarray] = []
     tot_oof_w: list[np.ndarray] = []
     for tr_m, va_m in folds:
-        wm_f, sd_m_f, _ = _fit_margin_ridge_core(Xm[tr_m], ym[tr_m], alpha_margin=alpha_margin)
+        wm_f, sd_m_f, pm_tr_f = _fit_margin_ridge_core(Xm[tr_m], ym[tr_m], alpha_margin=alpha_margin)
         Xm_va_s = np.nan_to_num(Xm[va_m] / sd_m_f, nan=0.0)
-        mgn_oof_errs.append(ym[va_m] - Xm_va_s @ wm_f)
+        pm_va_f = Xm_va_s @ wm_f
+        mgn_oof_errs.append(ym[va_m] - pm_va_f)
+        mgn_oof_preds.append(pm_va_f)
+        mgn_oof_wins.append(yw[va_m])
+
+        # Fold-causal heteroscedastic SD multiplier (zero leakage into wp_cal calibration)
+        mu_sf = np.nanmean(Xs[tr_m], axis=0)
+        sd_sf = np.maximum(1e-6, np.nanstd(Xs[tr_m], axis=0))
+        Xs_tr_sf = np.nan_to_num((Xs[tr_m] - mu_sf) / sd_sf, nan=0.0)
+        Xs_va_sf = np.nan_to_num((Xs[va_m] - mu_sf) / sd_sf, nan=0.0)
+        y_la_f = np.log(np.abs(ym[tr_m] - pm_tr_f) + 1.5)
+        w_sd_f = np.linalg.solve(
+            Xs_tr_sf.T @ Xs_tr_sf + 200.0 * np.eye(Xs.shape[1]),
+            Xs_tr_sf.T @ (y_la_f - float(np.mean(y_la_f))),
+        )
+        sd_norm_f = float(np.mean(np.exp(np.clip(Xs_tr_sf @ w_sd_f, -0.45, 0.45))))
+        mult_va_f = np.exp(np.clip(Xs_va_sf @ w_sd_f, -0.45, 0.45)) / max(1e-6, sd_norm_f)
+        mgn_oof_sd_mults.append(mult_va_f)
 
         wt_f, ym_t_f, mu_t_f, sd_t_f, _ = _fit_total_head_core(
             Xt[tr_m], yt_resid[tr_m], wt_obs[tr_m],
@@ -612,17 +636,34 @@ def _chronological_oof_resid_sds(
         tot_oof_w.append(wt_obs[va_m])
 
     if not mgn_oof_errs:
-        return mgn_in_sd, tot_in_sd
+        return mgn_in_sd, tot_in_sd, 1.0
 
     all_mgn = np.concatenate(mgn_oof_errs)
     all_tot = np.concatenate(tot_oof_errs)
     all_w = np.concatenate(tot_oof_w)
     if len(all_mgn) < 20:
-        return mgn_in_sd, tot_in_sd
+        return mgn_in_sd, tot_in_sd, 1.0
 
     mgn_oof_sd = float(np.std(all_mgn))
     tot_oof_sd = float(np.sqrt(np.average(all_tot ** 2, weights=all_w)))
-    return max(8.0, mgn_in_sd, mgn_oof_sd), max(10.0, tot_in_sd, tot_oof_sd)
+    mgn_resid_sd = max(8.0, mgn_in_sd, mgn_oof_sd)
+    tot_resid_sd = max(10.0, tot_in_sd, tot_oof_sd)
+
+    all_pm = np.concatenate(mgn_oof_preds)
+    all_mult = np.concatenate(mgn_oof_sd_mults)
+    all_yw = np.concatenate(mgn_oof_wins)
+    if len(all_pm) >= 50:
+        sd_oof_vec = np.clip(mgn_resid_sd * all_mult, 10.5, 18.5)
+
+        def _wp_oof_nll(scale: float) -> float:
+            p = np.clip(norm.cdf(all_pm / (scale * sd_oof_vec)), 1e-4, 1.0 - 1e-4)
+            return -float(np.mean(all_yw * np.log(p) + (1.0 - all_yw) * np.log(1.0 - p)))
+
+        wp_cal_oof = float(minimize_scalar(_wp_oof_nll, bounds=(0.82, 1.35), method="bounded").x)
+    else:
+        wp_cal_oof = 1.0
+
+    return mgn_resid_sd, tot_resid_sd, wp_cal_oof
 
 
 def fit_nba_match_model(
@@ -684,9 +725,11 @@ def fit_nba_match_model(
     )
     tot_in_sd = max(10.0, float(np.sqrt(np.average((yt_resid - pt_resid_tr) ** 2, weights=wt_obs))))
 
-    # Strictly chronological expanding OOF margin & total residual SDs inside the training window
-    mgn_resid_sd, tot_resid_sd = _chronological_oof_resid_sds(
-        tr, Xm, ym, Xt, yt_resid, wt_obs,
+    # Strictly chronological expanding OOF margin/total residual SDs + win-prob temperature
+    yw = tr["home_win"].to_numpy(dtype=np.float64)
+    Xs = tr[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
+    mgn_resid_sd, tot_resid_sd, wp_cal_oof = _chronological_oof_resid_sds(
+        tr, Xm, ym, yw, Xs, Xt, yt_resid, wt_obs,
         alpha_margin=alpha_margin,
         alpha_total=alpha_total,
         use_huber_totals=use_huber_totals,
@@ -695,7 +738,6 @@ def fit_nba_match_model(
     )
 
     # Heteroscedastic Margin SD head (pace + epistemic rating SE + missing impact + playoffs)
-    Xs = tr[list(NBA_MARGIN_SD_FEATS)].to_numpy(dtype=np.float64)
     mu_s = np.nanmean(Xs, axis=0)
     sd_s = np.maximum(1e-6, np.nanstd(Xs, axis=0))
     Xs_s = np.nan_to_num((Xs - mu_s) / sd_s, nan=0.0)
@@ -707,7 +749,6 @@ def fit_nba_match_model(
     sd_norm = float(np.mean(np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45))))
 
     # Exact zero-intercept antisymmetric Direct L2 Logistic head (preserves exact 50% neutral symmetry)
-    yw = tr["home_win"].to_numpy(dtype=np.float64)
     logit_coef: np.ndarray | None = None
     eff_logit_w = 0.0
     if logit_weight > 0.0 and len(tr) >= 100:
@@ -729,16 +770,8 @@ def fit_nba_match_model(
             logit_coef = np.asarray(res_l.x, dtype=np.float64)
             eff_logit_w = float(logit_weight)
 
-    # Calibrate Win-Probability temperature strictly on training residuals when pure Norm head is used
-    sd_tr_vec = np.clip(mgn_resid_sd * np.exp(np.clip(Xs_s @ w_sd, -0.45, 0.45)) / max(1e-6, sd_norm), 10.5, 18.5)
-    if eff_logit_w > 0.0:
-        wp_cal = 1.0
-    else:
-        def _wp_nll(scale: float) -> float:
-            p = np.clip(norm.cdf(pm_tr / (scale * sd_tr_vec)), 1e-4, 1.0 - 1e-4)
-            return -float(np.mean(yw * np.log(p) + (1.0 - yw) * np.log(1.0 - p)))
-
-        wp_cal = float(minimize_scalar(_wp_nll, bounds=(0.82, 1.25), method="bounded").x)
+    # Strictly chronological OOF Win-Probability temperature (eliminates in-sample pm_tr favorite overconfidence)
+    wp_cal = 1.0 if eff_logit_w > 0.0 else wp_cal_oof
 
     return NBAMatchModel(
         tot_coef=wt,

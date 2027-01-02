@@ -177,6 +177,17 @@ def test_match_model_chronological_oof_sd_and_tiny_fallback() -> None:
     mm_tiny = fit_nba_match_model(tiny, train_max_season=2023)
     assert np.isfinite(mm_tiny.mgn_resid_sd) and mm_tiny.mgn_resid_sd >= 8.0
     assert np.isfinite(mm_tiny.tot_resid_sd) and mm_tiny.tot_resid_sd >= 10.0
+    assert mm_tiny.wp_cal_scale == 1.0
+
+    # Chronological OOF wp_cal_scale must NOT suffer from in-sample shrinkage (noise-heavy DGP stays >= 0.90)
+    assert 0.90 <= mm.wp_cal_scale <= 1.35
+    # Exact neutral-site symmetry preserved under OOF wp_cal_scale (pred_margin=0 -> p_home_win=0.500000)
+    zero_row = mdf.iloc[[0]].copy()
+    for c in NBA_MARGIN_FEATS:
+        zero_row[c] = 0.0
+    pf_zero = mm.predict_full(zero_row)
+    assert abs(float(pf_zero["pred_margin"].iloc[0])) < 1e-12
+    assert abs(float(pf_zero["p_home_win"].iloc[0]) - 0.5) < 1e-12
 
 
 def test_spread_and_total_cal_scale_symmetry_and_overrides() -> None:
