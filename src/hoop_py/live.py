@@ -947,6 +947,7 @@ def score_upcoming_nba_slate(
         team_xrapm=xr_rost_all,
         bio_df=bio_df,
         hustle_df=hustle_df,
+        referee_games=ref_games_all,
     )
     feat_hist = feat_all[~feat_all["game_id"].isin(up_gids_1)].copy()
     feat_up = feat_all[
@@ -1043,6 +1044,7 @@ def score_upcoming_nba_slate(
             "away_team_name": NBA_ABBR_TO_FULL_NAME.get(meta["away_team"], meta["away_team"]),
             "referees": live_ref_crews.get((meta["home_team"], meta["away_team"]), []),
             "ref_tot_pts_oe": round(float(getattr(r, "ref_tot_pts_oe", 0.0)), 2),
+            "ref_fta_oe": round(float(getattr(r, "ref_fta_oe", 0.0)), 2),
             "ref_pf_oe": round(float(getattr(r, "ref_pf_oe", 0.0)), 2),
             "pred_margin": round(float(r.pred_margin), 2),
             "pred_margin_sd": round(float(r.pred_margin_sd), 2),

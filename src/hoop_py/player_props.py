@@ -471,6 +471,7 @@ def build_causal_nba_player_features(
     team_xrapm: pd.DataFrame | None = None,
     bio_df: pd.DataFrame | None = None,
     hustle_df: pd.DataFrame | None = None,
+    referee_games: pd.DataFrame | None = None,
     pretip_injuries: pd.DataFrame | None = None,
     include_pair_elasticity: bool = True,
 ) -> pd.DataFrame:
@@ -1036,6 +1037,18 @@ def build_causal_nba_player_features(
         df_out["hustle_boxout_pm"] = 0.0
         df_out["opp_hustle_def"] = 0.0
 
+    # Strictly causal (< gdate) official referee crew FTA tendency (0.0 when unavailable/WNBA)
+    if referee_games is not None and not referee_games.empty and "ref_fta_oe" in referee_games.columns:
+        rg_sub = (
+            referee_games[["game_id", "ref_fta_oe"]]
+            .assign(game_id=lambda d: d["game_id"].astype(str))
+            .drop_duplicates(subset=["game_id"], keep="last")
+        )
+        df_out = df_out.merge(rg_sub, on="game_id", how="left")
+        df_out["ref_fta_oe"] = pd.to_numeric(df_out["ref_fta_oe"], errors="coerce").fillna(0.0)
+    else:
+        df_out["ref_fta_oe"] = 0.0
+
     # Strictly causal (< gdate) player-pair teammate-out elasticity (v9.0: WF 2024-25 win overall & INJ>=25)
     pair_cols = ("pair_out_min_boost", "pair_out_pts_boost", "pair_out_ast_boost", "pair_out_reb_boost")
     if include_pair_elasticity:
@@ -1251,6 +1264,20 @@ def _stat_matrix(df: pd.DataFrame, prop: str, pred_min: np.ndarray, *, mode: str
             df["opp_hustle_def"].to_numpy(dtype=np.float64),
             df["pair_out_pts_boost"].to_numpy(dtype=np.float64) if "pair_out_pts_boost" in df.columns else np.zeros(len(df), dtype=np.float64),
         ])
+        if prop == "points":
+            # Strictly causal crew FTA whistle x player FT-drawing physics interaction
+            # (WF 2023-25 OOS verified on points only: 3/3 seasons, -0.91m CRPS / -1.58m MAE on top-Q FT-drawers)
+            ref_fta = (
+                df["ref_fta_oe"].to_numpy(dtype=np.float64)
+                if "ref_fta_oe" in df.columns
+                else np.zeros(len(df), dtype=np.float64)
+            )
+            cols.append(
+                pred_min
+                * df["fta_pm_slow"].to_numpy(dtype=np.float64)
+                * df["ft_pct_shrunk"].to_numpy(dtype=np.float64)
+                * ref_fta
+            )
         if prop == "pra":
             cols.extend([
                 pred_min * df["oreb_pm_slow"].to_numpy(dtype=np.float64),

@@ -104,14 +104,15 @@ def _build_players_parquet(
             df[c_p] = np.nan
 
     # Ensure optional NBA-only tracking cols exist cleanly on WNBA too (NaN -> float64)
-    for opt in ("hustle_def_pm", "hustle_boxout_pm", "matchup_def_dpts100", "def_tracking_blend", "boxout_48"):
+    for opt in ("unified_off_prior", "unified_def_prior", "hustle_def_pm", "hustle_boxout_pm", "matchup_def_dpts100", "def_tracking_blend", "boxout_48"):
         if opt not in df.columns:
             df[opt] = np.nan
 
     keep_cols = [
         "league", "season", "rank", "athlete_id", "player_name", "team", "pos", "pos_group",
         "games", "tot_min", "mpg", "ppg", "rpg", "apg", "age_at_game",
-        "xrapm_net", "xrapm_off", "xrapm_def", "proj_yr1", "proj_yr2", "proj_yr3", "proj_3yr_delta",
+        "xrapm_net", "xrapm_off", "xrapm_def", "unified_off_prior", "unified_def_prior",
+        "proj_yr1", "proj_yr2", "proj_yr3", "proj_3yr_delta",
         "pbp_epv_pm", "pbp_shoot_oe_pm",
         "pbp_create_pm", "pbp_play_pm", "pbp_def_pm",
         "hustle_def_pm", "matchup_def_dpts100", "def_tracking_blend",

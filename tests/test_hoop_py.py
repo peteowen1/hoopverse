@@ -813,3 +813,50 @@ def test_v95_season_boundary_roster_fix_wnba_alpha_and_causal_centering() -> Non
     adj = apply_prop_centering_factors(preds.iloc[[-1]], f1, use_latest=True)
     assert float(adj["pred_points"].iloc[0]) < 13.0
 
+
+def test_referee_fta_interaction_points_only_and_graceful_fallback() -> None:
+    """Strictly causal ref_fta_oe x expected FT points interaction is wired ONLY into points."""
+    from hoop_py.player_props import _stat_matrix
+
+    pb = _synthetic_nba()
+    f_none = build_causal_nba_player_features(pb)
+    assert "ref_fta_oe" in f_none.columns
+    assert np.all(f_none["ref_fta_oe"].to_numpy() == 0.0)
+
+    # Duplicate G2 row verifies keep="last" deduplication without row expansion; G3/G4 unmatched -> 0.0
+    rg = pd.DataFrame([
+        {"game_id": "G1", "ref_fta_oe": 2.5},
+        {"game_id": "G2", "ref_fta_oe": 99.0},
+        {"game_id": "G2", "ref_fta_oe": -1.75},
+    ])
+    f_ref = build_causal_nba_player_features(pb, referee_games=rg)
+    assert len(f_ref) == len(f_none)
+    assert np.allclose(f_ref.loc[f_ref["game_id"] == "G1", "ref_fta_oe"], 2.5)
+    assert np.allclose(f_ref.loc[f_ref["game_id"] == "G2", "ref_fta_oe"], -1.75)
+    assert np.allclose(f_ref.loc[f_ref["game_id"].isin(["G3", "G4"]), "ref_fta_oe"], 0.0)
+
+    pred_min = np.full(len(f_ref), 30.0, dtype=np.float64)
+    # Points matrix last column equals exact physics term pred_min * fta_pm_slow * ft_pct_shrunk * ref_fta_oe
+    x_pts_ref = _stat_matrix(f_ref, "points", pred_min, mode="pre_lineup")
+    x_pts_none = _stat_matrix(f_none, "points", pred_min, mode="pre_lineup")
+    expected_term = (
+        pred_min
+        * f_ref["fta_pm_slow"].to_numpy(dtype=np.float64)
+        * f_ref["ft_pct_shrunk"].to_numpy(dtype=np.float64)
+        * f_ref["ref_fta_oe"].to_numpy(dtype=np.float64)
+    )
+    assert np.allclose(x_pts_ref[:, -1], expected_term, atol=1e-12)
+    assert np.allclose(x_pts_none[:, -1], 0.0, atol=1e-12)
+    assert not np.allclose(x_pts_ref, x_pts_none)
+
+    # Backward compatibility when ref_fta_oe column is absent
+    x_pts_legacy = _stat_matrix(f_ref.drop(columns=["ref_fta_oe"]), "points", pred_min, mode="pre_lineup")
+    assert np.allclose(x_pts_legacy, x_pts_none, atol=1e-12)
+
+    # Rejected prop heads (pra, rebounds, assists, fg3m) MUST be 100% invariant to ref_fta_oe
+    for prop in ("pra", "rebounds", "assists", "fg3m"):
+        x_r = _stat_matrix(f_ref, prop, pred_min, mode="pre_lineup")
+        x_n = _stat_matrix(f_none, prop, pred_min, mode="pre_lineup")
+        assert np.allclose(x_r, x_n, atol=1e-12), f"{prop} should not depend on ref_fta_oe"
+
+
