@@ -180,6 +180,17 @@ from .referees_coaches import (
     build_halfcourt_transition_and_xreb,
     fetch_live_nba_referees,
 )
+from .scraper import (
+    archive_live_nba_injury_pdf,
+    parse_espn_game_summary,
+    parse_espn_scoreboard_events,
+    parse_nba_hustle_payload,
+    parse_nba_matchups_payload,
+    parse_nba_referees_summary_v3,
+    scrape_espn_incremental,
+    scrape_espn_new_bios,
+    scrape_nba_stats_incremental,
+)
 from .simulator import (
     NBA_EAST,
     NBA_LOTTERY_PICK1_ODDS,
@@ -232,6 +243,15 @@ __all__ = [
     "load_nba_referees_and_coaches",
     "sync_nba_referees_and_coaches",
     "cache_health_summary",
+    "parse_espn_scoreboard_events",
+    "parse_espn_game_summary",
+    "scrape_espn_new_bios",
+    "scrape_espn_incremental",
+    "parse_nba_hustle_payload",
+    "parse_nba_matchups_payload",
+    "parse_nba_referees_summary_v3",
+    "scrape_nba_stats_incremental",
+    "archive_live_nba_injury_pdf",
     "PropCopulaModel",
     "fit_prop_copula_model",
     "build_alt_line_ladder",

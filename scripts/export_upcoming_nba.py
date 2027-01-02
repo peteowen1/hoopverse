@@ -16,16 +16,20 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from hoop_py import (
     NBA_CACHE_DIR,
     append_shadow_slate_log,
+    archive_live_nba_injury_pdf,
     fetch_live_nba_lineups,
     load_nba_cache,
     score_upcoming_nba_slate,
+    scrape_espn_incremental,
+    scrape_nba_stats_incremental,
     sync_nba_data,
 )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export live v7.0 NBA slate JSON + append shadow CLV log.")
-    ap.add_argument("--sync", action="store_true", help="Refresh current-season parquets from sportsdataverse first.")
+    ap.add_argument("--sync", action="store_true", help="Incrementally scrape latest games directly from ESPN + stats.nba.com + NBA injury PDF.")
+    ap.add_argument("--use-sdv", action="store_true", help="Fallback to third-party sportsdataverse-data release sync instead of first-party scraper.")
     ap.add_argument("--offline", action="store_true", help="Skip live NBA PDF & ESPN fetches (cached schedule only).")
     ap.add_argument("--fast", action="store_true", help="Skip xRAPM/hustle stack (fast v7_fast mode for quick tests).")
     ap.add_argument("--as-of", type=str, default=None, help="Override slate date YYYY-MM-DD.")
@@ -47,7 +51,21 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.sync and not args.offline:
-        sync_nba_data(seasons=[2027], refresh_latest=True)
+        if args.use_sdv:
+            sync_nba_data(seasons=[2027], refresh_latest=True)
+        else:
+            res_espn = scrape_espn_incremental("nba", lookback_days=7, forward_days=7, include_pbp=True)
+            print(f"[SYNC ESPN] {res_espn}")
+            try:
+                res_nba = scrape_nba_stats_incremental(season=2027, max_games_per_run=25)
+                print(f"[SYNC NBA STATS] {res_nba}")
+            except Exception as exc:
+                print(f"[WARN] Direct stats.nba.com sync skipped ({exc}); continuing with ESPN cache.")
+            try:
+                res_inj = archive_live_nba_injury_pdf(season=2027)
+                print(f"[SYNC INJURY PDF] {res_inj}")
+            except Exception as exc:
+                print(f"[WARN] Injury PDF archive skipped ({exc}).")
 
     pb, tb, sc = load_nba_cache(NBA_CACHE_DIR)
     live_info = None
