@@ -14,10 +14,12 @@ import pandas as pd
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from hoop_py import (
+    XRAPMConfig,
     build_causal_hustle_ratings,
     build_causal_matchup_tracking_ratings,
     build_causal_pbp_epv_player_ratings,
     build_causal_player_impact_and_roster,
+    build_causal_unified_def_prior,
     build_causal_xrapm_ratings,
     build_player_bio_table,
     get_league_cache_dir,
@@ -44,7 +46,36 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
     pg_epv = pd.read_parquet(epv_p) if epv_p.exists() else pd.DataFrame()
     c_epv = build_causal_pbp_epv_player_ratings(pg_epv, pb, sc, league=league) if not pg_epv.empty else None
 
-    xr = build_causal_xrapm_ratings(stints, pb, player_impact=p_imp, pbp_epv_ratings=c_epv, schedule=sc, league=league)
+    core = load_league_player_core(league)
+
+    u_def = None
+    gh = gl = mo = md = pd.DataFrame()
+    xr_cfg = XRAPMConfig()
+    if league == "nba":
+        gh, gl = load_nba_hustle_cache()
+        mo, md = load_nba_matchups_cache()
+        if not gh.empty and not gl.empty and not md.empty:
+            u_def = build_causal_unified_def_prior(
+                pb[pb["season"] >= 2018],
+                gh,
+                gl,
+                md,
+                player_core=core if not core.empty else None,
+                schedule=sc[sc["season"] >= 2018],
+                league="nba",
+            )
+            xr_cfg = XRAPMConfig(prior_def_unified_weight=1.0, ridge_lambda_def=8000.0)
+
+    xr = build_causal_xrapm_ratings(
+        stints,
+        pb,
+        player_impact=p_imp,
+        pbp_epv_ratings=c_epv,
+        unified_def_prior=u_def,
+        schedule=sc,
+        league=league,
+        config=xr_cfg,
+    )
 
     # Take latest strictly causal snapshot in target_season per player
     pbc = clean_player_box(pb[pb["season"] == target_season], schedule=sc[sc["season"] == target_season], league=league)
@@ -77,18 +108,18 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
             how="left",
         )
 
-    core = load_league_player_core(league)
     if not core.empty:
         bio = build_player_bio_table(core, league=league)
         board = attach_causal_bio_features(board, bio, league=league)
 
     if league == "nba":
-        gh, gl = load_nba_hustle_cache()
+        if u_def is not None and not u_def.empty:
+            ud_l = u_def[u_def["season"] == target_season].sort_values("gdate").groupby("athlete_id", as_index=False).last()
+            board = board.merge(ud_l[["athlete_id", "unified_def_prior"]], on="athlete_id", how="left")
         if not gh.empty and not gl.empty:
             hu = build_causal_hustle_ratings(pb[pb["season"] >= 2018], gh, gl, schedule=sc[sc["season"] >= 2018], league="nba")
             hu_l = hu[hu["season"] == target_season].sort_values("gdate").groupby("athlete_id", as_index=False).last()
             board = board.merge(hu_l[["athlete_id", "hustle_def_pm", "hustle_boxout_pm"]], on="athlete_id", how="left")
-        mo, md = load_nba_matchups_cache()
         if not mo.empty and not md.empty:
             ma = build_causal_matchup_tracking_ratings(pb[pb["season"] >= 2018], mo, md, schedule=sc[sc["season"] >= 2018], league="nba")
             ma_l = ma[ma["season"] == target_season].sort_values("gdate").groupby("athlete_id", as_index=False).last()
@@ -121,7 +152,7 @@ def export_league_leaderboard(league: str, min_hist: int, target_season: int, mi
     tmp.replace(out_json)
 
     print(f"\n=== {league.upper()} {target_season} v7.0 LEADERBOARD (n={len(board)} >= {min_minutes:.0f}m -> {out_json.name}) ===")
-    cols_show = [c for c in ("rank", "player_name", "team", "age_at_game", "mpg", "xrapm_off", "xrapm_def", "xrapm_net", "pbp_epv_pm", "def_tracking_blend") if c in board.columns]
+    cols_show = [c for c in ("rank", "player_name", "team", "age_at_game", "mpg", "xrapm_off", "xrapm_def", "xrapm_net", "unified_def_prior", "pbp_epv_pm") if c in board.columns]
     print(board[cols_show].head(10).to_string(index=False))
     return board
 

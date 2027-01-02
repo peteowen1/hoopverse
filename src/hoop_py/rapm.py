@@ -173,6 +173,7 @@ class XRAPMConfig:
     prior_epv_weight: float = 0.45
     prior_def_hustle_weight: float = 0.0
     prior_def_matchup_weight: float = 0.0
+    prior_def_unified_weight: float = 0.0
     luck_adj_off_w: float = 0.25
     luck_adj_def_w: float = 0.25
     blowout_weight_mode: str = "tanh_margin"
@@ -845,6 +846,7 @@ def build_causal_xrapm_ratings(
     pbp_epv_ratings: pd.DataFrame | None = None,
     hustle_ratings: pd.DataFrame | None = None,
     matchup_ratings: pd.DataFrame | None = None,
+    unified_def_prior: pd.DataFrame | None = None,
     schedule: pd.DataFrame | None = None,
     league: str = "nba",
     config: XRAPMConfig | None = None,
@@ -906,6 +908,11 @@ def build_causal_xrapm_ratings(
     if matchup_ratings is not None and not matchup_ratings.empty and "matchup_def_dpts100" in matchup_ratings.columns:
         for r in matchup_ratings[["game_id", "athlete_id", "matchup_def_dpts100"]].itertuples(index=False):
             matchup_def_map[(str(r.game_id), str(r.athlete_id))] = float(r.matchup_def_dpts100)
+
+    unified_def_map: dict[tuple[str, str], float] = {}
+    if unified_def_prior is not None and not unified_def_prior.empty and "unified_def_prior" in unified_def_prior.columns:
+        for r in unified_def_prior[["game_id", "athlete_id", "unified_def_prior"]].itertuples(index=False):
+            unified_def_map[(str(r.game_id), str(r.athlete_id))] = float(r.unified_def_prior)
 
     pb_gdays = pb_act["gdate"].to_numpy().astype("datetime64[D]").astype(np.int64)
     pb_gids = pb_act["game_id"].to_numpy()
@@ -1126,21 +1133,26 @@ def build_causal_xrapm_ratings(
         out_net[lo:hi] = np.clip(x_off + x_def, -14.0, 16.0)
         out_poss[lo:hi] = player_poss_eff[sl]
 
-        # Update causal Box + PBP EPV (+ optional defensive Hustle & Matchup) prior vector ONLY AFTER emitting day_int
+        # Update causal Box + PBP EPV (+ optional unified or legacy defensive) prior vector ONLY AFTER emitting day_int
+        use_unified_def = (unified_def_prior is not None) and (cfg.prior_def_unified_weight > 0.0)
         for idx in range(lo, hi):
             pi = int(pb_aidx[idx])
             k = (pb_gids[idx], pb_aids[idx])
             b_val = box_map.get(k, 0.0)
             e_off, e_def = epv_map.get(k, (0.0, 0.0))
-            h_def = hustle_def_map.get(k, 0.0)
-            m_def = matchup_def_map.get(k, 0.0)
             p_o = cfg.prior_box_weight * (0.28 * b_val) + cfg.prior_epv_weight * (0.55 * e_off)
-            p_d = (
-                cfg.prior_box_weight * (0.17 * b_val)
-                + cfg.prior_epv_weight * (0.45 * e_def)
-                + cfg.prior_def_hustle_weight * h_def
-                + cfg.prior_def_matchup_weight * m_def
-            )
+            if use_unified_def:
+                # Joint 17-feature Box + Bio + Hustle + Matchups prior already incorporates defensive box stats
+                p_d = cfg.prior_def_unified_weight * unified_def_map.get(k, 0.0)
+            else:
+                h_def = hustle_def_map.get(k, 0.0)
+                m_def = matchup_def_map.get(k, 0.0)
+                p_d = (
+                    cfg.prior_box_weight * (0.17 * b_val)
+                    + cfg.prior_epv_weight * (0.45 * e_def)
+                    + cfg.prior_def_hustle_weight * h_def
+                    + cfg.prior_def_matchup_weight * m_def
+                )
             prior_off[pi] = float(np.clip(p_o, -6.0, 8.0))
             prior_def_allow[pi] = float(np.clip(-p_d, -6.0, 6.0))
 

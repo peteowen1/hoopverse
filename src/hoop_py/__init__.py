@@ -103,7 +103,11 @@ from .match_model import (
 from .matchups import (
     MATCHUP_DEF_DRAPM_WEIGHTS,
     MATCHUP_LG_MEANS,
+    UNIFIED_DEF_PRIOR_LG_RATES,
+    UNIFIED_DEF_PRIOR_MEANS,
+    UNIFIED_DEF_PRIOR_WEIGHTS,
     build_causal_matchup_tracking_ratings,
+    build_causal_unified_def_prior,
 )
 from .pbp import (
     NON_TEAM_FOUL_CLASSES,
@@ -243,7 +247,11 @@ __all__ = [
     "simulate_nba_season_and_playoffs",
     "MATCHUP_DEF_DRAPM_WEIGHTS",
     "MATCHUP_LG_MEANS",
+    "UNIFIED_DEF_PRIOR_LG_RATES",
+    "UNIFIED_DEF_PRIOR_MEANS",
+    "UNIFIED_DEF_PRIOR_WEIGHTS",
     "build_causal_matchup_tracking_ratings",
+    "build_causal_unified_def_prior",
     "AgingDraftModel",
     "build_player_bio_table",
     "attach_causal_bio_features",
