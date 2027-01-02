@@ -104,6 +104,7 @@ NBA_MATCH_FEATS: tuple[str, ...] = NBA_MARGIN_FEATS
 DEFAULT_SPREAD_CAL_SCALE: float = 1.35
 DEFAULT_TOTAL_CAL_SCALE: float = 1.35
 DEFAULT_HONEST_T60_MIN_SEASON: int = 2020
+_UNSET: Any = object()
 
 
 def _resolve_cal_scale(
@@ -627,22 +628,30 @@ def _chronological_oof_resid_sds(
 def fit_nba_match_model(
     mdf: pd.DataFrame,
     *,
+    league: str = "nba",
     train_max_season: int = 2025,
     train_min_season: int | None = None,
-    alpha_margin: float = 60.0,
-    alpha_total: float = 200.0,
-    tot_season_hl: float | None = 2.0,
+    alpha_margin: float | Any = _UNSET,
+    alpha_total: float | Any = _UNSET,
+    tot_season_hl: float | None | Any = _UNSET,
     use_huber_totals: bool = False,
     logit_weight: float = 0.0,
-    spread_cal_scale: float = DEFAULT_SPREAD_CAL_SCALE,
-    total_cal_scale: float = DEFAULT_TOTAL_CAL_SCALE,
+    spread_cal_scale: float | Any = _UNSET,
+    total_cal_scale: float | Any = _UNSET,
 ) -> NBAMatchModel:
     """Fit antisymmetric NBA/WNBA Margin + recency-weighted Total Ridge + Heteroscedastic SD models <= train_max_season.
 
     Optional ``use_huber_totals=True`` and ``logit_weight>0`` knobs are retained for research/ablation;
-    defaults keep the locked 2026-27 OOS champion (Ridge Totals alpha=200 + calibrated Heteroscedastic Norm)
-    with chronological expanding OOF residual SDs and pre-holdout-fitted ``spread_cal_scale`` / ``total_cal_scale``.
+    defaults pull league-specific pre-holdout-verified hyperparameters from ``LEAGUE_CONFIG[league]``
+    (NBA: alpha_margin=60, alpha_total=200, tot_season_hl=2.0, cal_scales=1.35/1.35;
+    WNBA: alpha_margin=450, alpha_total=800, tot_season_hl=None, cal_scales=1.35/2.50).
     """
+    lcfg = get_league_config(league)
+    alpha_margin = float(lcfg.get("alpha_margin", 60.0)) if alpha_margin is _UNSET else float(alpha_margin)
+    alpha_total = float(lcfg.get("alpha_total", 200.0)) if alpha_total is _UNSET else float(alpha_total)
+    tot_season_hl = lcfg.get("tot_season_hl", 2.0) if tot_season_hl is _UNSET else tot_season_hl
+    spread_cal_scale = float(lcfg.get("spread_cal_scale", DEFAULT_SPREAD_CAL_SCALE)) if spread_cal_scale is _UNSET else float(spread_cal_scale)
+    total_cal_scale = float(lcfg.get("total_cal_scale", DEFAULT_TOTAL_CAL_SCALE)) if total_cal_scale is _UNSET else float(total_cal_scale)
     mask = mdf["season"] <= train_max_season
     if train_min_season is not None:
         mask &= mdf["season"] >= train_min_season
@@ -757,8 +766,10 @@ def fit_nba_match_model(
 def generate_oof_match_predictions(
     mdf: pd.DataFrame,
     *,
-    alpha_margin: float = 60.0,
-    alpha_total: float = 200.0,
+    league: str = "nba",
+    alpha_margin: float | Any = _UNSET,
+    alpha_total: float | Any = _UNSET,
+    tot_season_hl: float | None | Any = _UNSET,
 ) -> pd.DataFrame:
     """Produce strictly causal expanding-window out-of-sample match predictions per season.
 
@@ -777,7 +788,14 @@ def generate_oof_match_predictions(
             sub["pred_total_sd"] = 18.5
             sub["p_home_win"] = np.clip(norm.cdf(sub["pred_margin"] / 14.0), 0.01, 0.99)
         else:
-            mdl = fit_nba_match_model(mdf, train_max_season=szn - 1, alpha_margin=alpha_margin, alpha_total=alpha_total)
+            mdl = fit_nba_match_model(
+                mdf,
+                league=league,
+                train_max_season=szn - 1,
+                alpha_margin=alpha_margin,
+                alpha_total=alpha_total,
+                tot_season_hl=tot_season_hl,
+            )
             pf = mdl.predict_full(sub)
             for c in pf.columns:
                 sub[c] = pf[c].to_numpy()

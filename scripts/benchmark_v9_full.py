@@ -161,7 +161,7 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
 
     alpha_m = float(lcfg["alpha_margin"])
     mdf = build_nba_match_features(tb, schedule=sc, league=league, team_ratings=tr, team_roster=rost, team_xrapm=xr_rost, referee_games=game_refs)
-    mm = fit_nba_match_model(mdf, train_max_season=train_max_szn, train_min_season=train_min_szn, alpha_margin=alpha_m)
+    mm = fit_nba_match_model(mdf, league=league, train_max_season=train_max_szn, train_min_season=train_min_szn)
     sc_r = _offline_spread_check(mdf, mm, league, test_min_szn)
     print(
         f"Match v9.5 [T-0m Active, alpha_m={alpha_m:.0f}, n={sc_r['n']:4d}] WinLL={sc_r['ll_mod']:.5f} vs Mkt={sc_r['ll_mkt']:.5f} "
@@ -194,7 +194,7 @@ def run_league(league: str, min_hist_szn: int, train_min_szn: int, train_max_szn
             f"MgnMAE={sc_t60['mae_mod']:.3f} vs {sc_t60['mae_mkt']:.3f} | TotMAE={sc_t60['tot_mae']:.3f} TotRMSE={sc_t60['tot_rmse']:.3f} | Corr={sc_t60['corr']:.4f}"
         )
 
-    mp_oof = generate_oof_match_predictions(mdf[mdf["season"] >= train_min_szn - 1], alpha_margin=alpha_m)
+    mp_oof = generate_oof_match_predictions(mdf[mdf["season"] >= train_min_szn - 1], league=league)
     pb_p = pb[pb["season"] >= 2018].copy()
     sc_p = sc[sc["season"] >= 2018].copy()
     rot_cut = float(lcfg["min_rotation_cut"])

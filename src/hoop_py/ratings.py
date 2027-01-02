@@ -213,8 +213,11 @@ def build_causal_team_ratings(
     league: str = "nba",
 ) -> pd.DataFrame:
     """Compute strictly causal day-by-day opponent-adjusted NBA or WNBA team ratings (< gdate)."""
-    cfg = config or TeamRatingConfig()
     lcfg = get_league_config(league)
+    cfg = config or TeamRatingConfig(
+        ridge_lambda_pace_fast=float(lcfg.get("ridge_lambda_pace_fast", 8.0)),
+        ridge_lambda_pace_slow=float(lcfg.get("ridge_lambda_pace_slow", 12.0)),
+    )
     teams_sorted = tuple(sorted(lcfg["teams"]))
     team_idx_map = {t: i for i, t in enumerate(teams_sorted)}
     n_teams = len(teams_sorted)
